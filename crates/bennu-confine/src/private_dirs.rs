@@ -77,16 +77,48 @@ pub(crate) fn enter(readable: &[PathBuf], writable: &[PathBuf]) -> io::Result<Ve
         let source = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
         mount(Some(&source), &path, None, libc::MS_BIND | libc::MS_REC, None)?;
         if binding == Binding::ReadOnly {
+            let locked_flags = existing_mount_flags(&path)?;
             mount(
                 None,
                 &path,
                 None,
-                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY,
+                libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | locked_flags,
                 None,
             )?;
         }
     }
     Ok(hidden)
+}
+
+/// 读回已有挂载点上的标志（如 `nosuid`、`nodev`、`noexec`、`noatime` 等）。
+/// 在非特权用户命名空间里，内核锁住了原挂载点的安全标志，`MS_REMOUNT | MS_BIND | MS_RDONLY`
+/// 若不带上它们会直接报 `EPERM`。
+fn existing_mount_flags(path: &Path) -> io::Result<libc::c_ulong> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other)?;
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` 是以 NUL 结尾的有效路径，`vfs` 是有效可写缓冲区。
+    if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut flags: libc::c_ulong = 0;
+    let map = [
+        (libc::ST_NOSUID, libc::MS_NOSUID),
+        (libc::ST_NODEV, libc::MS_NODEV),
+        (libc::ST_NOEXEC, libc::MS_NOEXEC),
+        (libc::ST_NOATIME, libc::MS_NOATIME),
+        (libc::ST_NODIRATIME, libc::MS_NODIRATIME),
+        (libc::ST_RELATIME, libc::MS_RELATIME),
+        (libc::ST_SYNCHRONOUS, libc::MS_SYNCHRONOUS),
+        (libc::ST_MANDLOCK, libc::MS_MANDLOCK),
+    ];
+    for (st_flag, ms_flag) in map {
+        if vfs.f_flag & st_flag != 0 {
+            flags |= ms_flag;
+        }
+    }
+    Ok(flags)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
