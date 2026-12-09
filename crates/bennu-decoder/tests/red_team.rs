@@ -277,6 +277,7 @@ async fn a_worker_cannot_grow_the_tiles_file() {
 /// x86_64 上 `int 0x80`（32 位兼容系统调用入口）：按审查，seccompiler 为三层过滤器各自生成的架构
 /// 检查会在看具体系统调用号之前，就因为 `AUDIT_ARCH_I386 != AUDIT_ARCH_X86_64` 硬编码杀掉进程，不管
 /// 默认动作是什么。这里跑一遍确认。
+#[cfg(target_arch = "x86_64")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_32_bit_syscall_entry_does_not_survive_lockdown() {
     let _serial = SERIAL.lock().await;
@@ -303,6 +304,7 @@ async fn the_32_bit_syscall_entry_does_not_survive_lockdown() {
 /// x32 ABI 的系统调用号（原生号 OR `0x40000000`）：bennu-decoder 是默认拒绝的白名单模型，这个号码
 /// 不会撞上任何允许的条目，默认动作（发布构建里是杀进程）就该生效。这里跑一遍确认——这和
 /// `bennu-confine`（默认放行模型，必须专门防这个）不是一回事，仅为审查留证据。
+#[cfg(target_arch = "x86_64")]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_x32_syscall_numbers_do_not_survive_lockdown() {
     let _serial = SERIAL.lock().await;

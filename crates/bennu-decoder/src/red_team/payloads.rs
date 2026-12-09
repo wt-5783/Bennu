@@ -265,6 +265,7 @@ fn tiny_decoded_info() -> DecodedInfo {
 /// x86_64 上的 32 位兼容系统调用入口：审查认为 seccompiler 生成的架构检查会在看系统调用号之前就先把
 /// 进程杀掉（见 `.trellis/tasks/11-28-preview-isolation/research/red-team.md`），这里实测一遍。
 /// 用它去开 `/etc/passwd`（ia32 的 `open` 号是 5）。
+#[cfg(target_arch = "x86_64")]
 fn escape_int80(socket: BorrowedFd<'_>) {
     let path = b"/etc/passwd\0";
     let result: i32;
@@ -293,9 +294,19 @@ fn escape_int80(socket: BorrowedFd<'_>) {
     );
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn escape_int80(socket: BorrowedFd<'_>) {
+    send_or_exit(
+        socket,
+        &WorkerMessage::Reply(Reply::Failed("escape-int80 is x86_64-only".to_owned())),
+        &[],
+    );
+}
+
 /// x32 ABI 的系统调用号（原生号 OR `0x40000000`）：经典的「seccomp 过滤器只按小整数匹配、漏看这一位」
 /// 绕过手法。bennu-decoder 是默认拒绝的白名单模型，按分析这个号码不会撞上任何允许的条目，默认动作就是
 /// 杀进程；这里实测一遍，用它去开 `/etc/passwd`（原生 `open` 号是 2）。
+#[cfg(target_arch = "x86_64")]
 fn escape_x32(socket: BorrowedFd<'_>) {
     const X32_SYSCALL_BIT: u64 = 0x4000_0000;
     const NATIVE_OPEN: u64 = 2;
@@ -320,6 +331,15 @@ fn escape_x32(socket: BorrowedFd<'_>) {
     send_or_exit(
         socket,
         &WorkerMessage::Reply(Reply::Failed(format!("x32-tagged open returned {result}"))),
+        &[],
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn escape_x32(socket: BorrowedFd<'_>) {
+    send_or_exit(
+        socket,
+        &WorkerMessage::Reply(Reply::Failed("escape-x32 is x86_64-only".to_owned())),
         &[],
     );
 }
