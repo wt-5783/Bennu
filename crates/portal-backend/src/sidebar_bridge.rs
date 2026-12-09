@@ -7,7 +7,9 @@
 
 use iced::{window, Task};
 
-use crate::picker_session::{load_sidebar_data, PickerSession, SessionMessage};
+use crate::picker_session::{
+    load_sidebar_dynamic, load_sidebar_places, PickerSession, SessionMessage,
+};
 use crate::{Message, PickerDaemon};
 
 /// 侧栏拖宽起点：指针增量即宽度增量。
@@ -17,12 +19,22 @@ pub(crate) struct SidebarResizeDrag {
     width_start: f32,
 }
 
-/// 侧边栏数据一次性加载：与每窗重解析主题同模式（打开时读一次，
-/// 打开期间主程序改收藏/连接不影响已开窗口）。
+/// 侧边栏数据两阶段并行加载：基础位置/收藏走纯本地读取立即呈现，
+/// 设备/网络挂载/标签等异步查询并行进行并增量回填，避免拖慢基础入口显示。
 pub(crate) fn sidebar_data_task(window_id: window::Id) -> Task<Message> {
-    Task::perform(load_sidebar_data(), move |data| {
-        Message::Session(window_id, SessionMessage::SidebarDataLoaded(Box::new(data)))
-    })
+    let places = Task::perform(load_sidebar_places(), move |data| {
+        Message::Session(
+            window_id,
+            SessionMessage::SidebarPlacesLoaded(Box::new(data)),
+        )
+    });
+    let dynamic = Task::perform(load_sidebar_dynamic(), move |data| {
+        Message::Session(
+            window_id,
+            SessionMessage::SidebarDynamicLoaded(Box::new(data)),
+        )
+    });
+    Task::batch([places, dynamic])
 }
 
 /// 设备挂载 / 解锁：回信携带结果（打开的路径、要密码、错误）。

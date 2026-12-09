@@ -235,8 +235,10 @@ pub(crate) enum SessionMessage {
         /// `Ok(None)`：只读缓存的预览档位请求没命中。
         outcome: Result<Option<CachedThumbnail>, ThumbnailLoadFailed>,
     },
-    /// 侧边栏数据回填（窗口打开时一次性读取）。
-    SidebarDataLoaded(Box<super::sidebar::PickerSidebarData>),
+    /// 第一阶段侧边栏本地数据回填（基础位置、收藏、智能文件夹、已存连接列表）。
+    SidebarPlacesLoaded(Box<super::sidebar::PickerSidebarPlaces>),
+    /// 第二阶段侧边栏动态数据回填（存储设备、网络挂载状态、搜索标签、运行中 Bennu 目录）。
+    SidebarDynamicLoaded(Box<super::sidebar::PickerSidebarDynamic>),
     /// 点击位置/收藏行：导航到对应目录。
     SidebarLocationPressed {
         path: std::path::PathBuf,

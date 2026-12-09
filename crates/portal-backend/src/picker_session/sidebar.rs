@@ -96,64 +96,51 @@ impl PickerSidebarState {
     }
 }
 
-/// 窗口打开时一次性读取的侧边栏数据载荷（main 层 Task::perform 回填）。
+/// 窗口打开时第一阶段加载的本地侧边栏数据（基础位置、收藏、智能文件夹、已存网络连接列表、
+/// 收藏文件夹样式）：只读本地配置与扩展属性，不等待任何异步 D-Bus / GVfs / 设备查询，
+/// 让“主目录 / 桌面 / 文档 / 图片 / 下载”等入口在弹窗打开瞬间立刻出现。
 #[derive(Debug, Clone)]
-pub(crate) struct PickerSidebarData {
+pub(crate) struct PickerSidebarPlaces {
     pub(crate) locations: Vec<SidebarLocation>,
+    pub(crate) connections: Vec<SidebarNetworkConnectionEntry>,
+    pub(crate) folder_styles: HashMap<PathBuf, FolderStyle>,
+    pub(crate) smart_folders: Vec<String>,
+}
+
+/// 窗口打开时第二阶段异步加载的动态侧边栏数据（设备快照、网络挂载状态、搜索标签、
+/// 正在运行的 Bennu 窗口目录）：与第一阶段并行启动，就绪后增量回填，不阻塞基础位置显示。
+#[derive(Debug, Clone)]
+pub(crate) struct PickerSidebarDynamic {
     pub(crate) connections: Vec<SidebarNetworkConnectionEntry>,
     /// 连着、但不在保存的连接里的网络位置：点开就进去。
     pub(crate) unsaved_connections: Vec<MountedNetworkLocation>,
     pub(crate) devices: Vec<SidebarDeviceEntry>,
     pub(crate) provider_failures: Vec<StorageDeviceProviderFailure>,
-    pub(crate) folder_styles: HashMap<PathBuf, FolderStyle>,
-    pub(crate) smart_folders: Vec<String>,
     pub(crate) tags: Vec<Tag>,
     pub(crate) bennu_folders: Vec<PathBuf>,
 }
 
-/// 异步读取侧边栏数据：主程序设置行（收藏 + 保存的网络连接 + 智能文件夹，与主程序侧边栏同一份）
-/// → 位置/收藏计算 → 设备快照 + 网络挂载状态批量查询 + 搜索服务的已知标签 + 开着的 Bennu 看着的
-/// 文件夹。任何一步失败都降级为空集（portal 常驻进程不能因配置/系统异常 panic），设置读不了时记日志。
-pub(crate) async fn load_sidebar_data() -> PickerSidebarData {
-    let home = file_core::app_dirs::home_dir();
-    let settings = match read_sidebar_settings(&crate::theme::state_database_path()) {
+fn read_sidebar_settings_or_default() -> PickerSidebarSettings {
+    match read_sidebar_settings(&crate::theme::state_database_path()) {
         Ok(settings) => settings,
         Err(error) => {
             tracing::warn!(%error, "Bennu settings could not be read; showing default places");
             PickerSidebarSettings::default()
         }
-    };
+    }
+}
+
+/// 第一阶段：只读本地设置、用户目录/收藏与本地收藏样式，极快返回。
+pub(crate) async fn load_sidebar_places() -> PickerSidebarPlaces {
+    let home = file_core::app_dirs::home_dir();
+    let settings = read_sidebar_settings_or_default();
     let config = settings.places;
     let locations = sidebar_locations(&home, config.favorites.as_deref());
-
-    let mut connections: Vec<SidebarNetworkConnectionEntry> = config
+    let connections: Vec<SidebarNetworkConnectionEntry> = config
         .network_connections
         .into_iter()
         .map(SidebarNetworkConnectionEntry::new)
         .collect();
-    let mounts = load_network_mounts(
-        connections
-            .iter()
-            .map(|entry| entry.connection.clone())
-            .collect(),
-    )
-    .await
-    .unwrap_or_default();
-    for entry in &mut connections {
-        if let Some((_, state)) = mounts
-            .states
-            .iter()
-            .find(|(id, _)| id == &entry.connection.id)
-        {
-            entry.state = state.clone();
-        }
-    }
-
-    let (snapshot, tags, bennu_folders) = tokio::join!(
-        load_storage_devices(),
-        super::sidebar_searches::known_tags(),
-        desktop_linux::shown_folders_of_running_bennu(),
-    );
     let favorites: Vec<PathBuf> = locations
         .iter()
         .filter(|location| location.kind.is_user_favorite())
@@ -171,12 +158,46 @@ pub(crate) async fn load_sidebar_data() -> PickerSidebarData {
     })
     .await
     .unwrap_or_default();
-    PickerSidebarData {
+    PickerSidebarPlaces {
+        locations,
+        connections,
         folder_styles,
         smart_folders: settings.smart_folders,
-        tags,
-        bennu_folders,
-        locations,
+    }
+}
+
+/// 第二阶段：并行查询网络挂载、存储设备、搜索标签与运行中的 Bennu 窗口目录。
+/// 任何一步失败都降级为空集（portal 常驻进程不能因配置/系统异常 panic）。
+pub(crate) async fn load_sidebar_dynamic() -> PickerSidebarDynamic {
+    let settings = read_sidebar_settings_or_default();
+    let mut connections: Vec<SidebarNetworkConnectionEntry> = settings
+        .places
+        .network_connections
+        .into_iter()
+        .map(SidebarNetworkConnectionEntry::new)
+        .collect();
+    let connection_specs: Vec<NetworkConnection> = connections
+        .iter()
+        .map(|entry| entry.connection.clone())
+        .collect();
+
+    let (mounts_result, snapshot, tags, bennu_folders) = tokio::join!(
+        load_network_mounts(connection_specs),
+        load_storage_devices(),
+        super::sidebar_searches::known_tags(),
+        desktop_linux::shown_folders_of_running_bennu(),
+    );
+    let mounts = mounts_result.unwrap_or_default();
+    for entry in &mut connections {
+        if let Some((_, state)) = mounts
+            .states
+            .iter()
+            .find(|(id, _)| id == &entry.connection.id)
+        {
+            entry.state = state.clone();
+        }
+    }
+    PickerSidebarDynamic {
         connections,
         unsaved_connections: mounts.unsaved,
         devices: snapshot
@@ -185,6 +206,8 @@ pub(crate) async fn load_sidebar_data() -> PickerSidebarData {
             .map(SidebarDeviceEntry::from_storage_device)
             .collect(),
         provider_failures: snapshot.provider_failures,
+        tags,
+        bennu_folders,
     }
 }
 
@@ -218,16 +241,43 @@ impl PickerSession {
             .map(|entry| entry.connection.clone())
     }
 
-    pub(crate) fn accept_sidebar_data(&mut self, data: PickerSidebarData) -> SessionEffect {
-        self.sidebar.locations = data.locations;
-        self.sidebar.connections = data.connections;
-        self.sidebar.unsaved_connections = data.unsaved_connections;
-        self.sidebar.devices = data.devices;
-        self.sidebar.provider_failures = data.provider_failures;
-        self.sidebar.folder_styles = data.folder_styles;
-        self.sidebar.smart_folders = data.smart_folders;
-        self.sidebar.tags = data.tags;
-        self.sidebar.bennu_folders = data.bennu_folders;
+    pub(crate) fn accept_sidebar_places(&mut self, places: PickerSidebarPlaces) -> SessionEffect {
+        self.sidebar.locations = places.locations;
+        self.sidebar.folder_styles = places.folder_styles;
+        self.sidebar.smart_folders = places.smart_folders;
+        // 若第二阶段尚未先一步回填带挂载状态的连接列表，先展示已保存连接。
+        if self.sidebar.connections.is_empty() {
+            self.sidebar.connections = places.connections;
+        }
+        // 侧栏内容高度骤变：核实滚动条溢出。
+        SessionEffect::VerifyScrollbarLayout
+    }
+
+    pub(crate) fn accept_sidebar_dynamic(&mut self, dynamic: PickerSidebarDynamic) -> SessionEffect {
+        if self.sidebar.connections.is_empty() {
+            self.sidebar.connections = dynamic.connections;
+        } else {
+            // 保留用户已发起的 Connecting 状态，其余连接按实测挂载状态更新。
+            let mut next = dynamic.connections;
+            for entry in &mut next {
+                if let Some(existing) = self
+                    .sidebar
+                    .connections
+                    .iter()
+                    .find(|existing| existing.id() == entry.id())
+                {
+                    if matches!(existing.state, NetworkMountState::Connecting) {
+                        entry.state = NetworkMountState::Connecting;
+                    }
+                }
+            }
+            self.sidebar.connections = next;
+        }
+        self.sidebar.unsaved_connections = dynamic.unsaved_connections;
+        self.sidebar.devices = dynamic.devices;
+        self.sidebar.provider_failures = dynamic.provider_failures;
+        self.sidebar.tags = dynamic.tags;
+        self.sidebar.bennu_folders = dynamic.bennu_folders;
         // 侧栏内容高度骤变：核实滚动条溢出。
         SessionEffect::VerifyScrollbarLayout
     }

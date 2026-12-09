@@ -2,7 +2,7 @@
 //! 挂载交互（防重入/成功导航/失败提示）、SaveFile 回收站确认禁用。
 
 use super::*;
-use crate::picker_session::sidebar::PickerSidebarData;
+use crate::picker_session::sidebar::{PickerSidebarDynamic, PickerSidebarPlaces};
 use bennu_sidebar::{
     Passphrase, SavedNetworkConnection, SidebarDeviceAction, SidebarDeviceActionOutcome,
     SidebarDeviceEntry, SidebarLocation, SidebarLocationKind, SidebarNetworkConnectionEntry,
@@ -49,18 +49,33 @@ fn saved_connection(id: &str) -> SidebarNetworkConnectionEntry {
     ))
 }
 
-fn sidebar_data() -> PickerSidebarData {
-    PickerSidebarData {
+fn sidebar_places() -> PickerSidebarPlaces {
+    PickerSidebarPlaces {
         folder_styles: std::collections::HashMap::new(),
         locations: vec![home_location()],
+        connections: vec![saved_connection("nas")],
+        smart_folders: vec!["会议 类型:文档".to_owned()],
+    }
+}
+
+fn sidebar_dynamic() -> PickerSidebarDynamic {
+    PickerSidebarDynamic {
         connections: vec![saved_connection("nas")],
         unsaved_connections: Vec::new(),
         devices: vec![unmounted_device("udisk")],
         provider_failures: Vec::new(),
-        smart_folders: vec!["会议 类型:文档".to_owned()],
         tags: Vec::new(),
         bennu_folders: vec![PathBuf::from("/srv/projects")],
     }
+}
+
+fn load_full_sidebar(session: &mut PickerSession) {
+    session.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    session.update(SessionMessage::SidebarDynamicLoaded(Box::new(
+        sidebar_dynamic(),
+    )));
 }
 
 #[test]
@@ -71,8 +86,18 @@ fn sidebar_data_backfill_replaces_state_and_verifies_scrollbar() {
     });
     assert!(session.sidebar().locations.is_empty());
 
-    let effect = session.update(SessionMessage::SidebarDataLoaded(Box::new(sidebar_data())));
+    let effect = session.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    assert!(matches!(effect, SessionEffect::VerifyScrollbarLayout));
+    assert_eq!(session.sidebar().locations.len(), 1);
+    assert_eq!(session.sidebar().connections.len(), 1);
+    assert_eq!(session.sidebar().smart_folders, ["会议 类型:文档"]);
+    assert!(session.sidebar().devices.is_empty());
 
+    let effect = session.update(SessionMessage::SidebarDynamicLoaded(Box::new(
+        sidebar_dynamic(),
+    )));
     assert!(matches!(effect, SessionEffect::VerifyScrollbarLayout));
     assert_eq!(session.sidebar().locations.len(), 1);
     assert_eq!(session.sidebar().connections.len(), 1);
@@ -82,6 +107,50 @@ fn sidebar_data_backfill_replaces_state_and_verifies_scrollbar() {
         [PathBuf::from("/srv/projects")]
     );
     assert_eq!(session.sidebar().devices.len(), 1);
+}
+
+#[test]
+fn sidebar_dynamic_preserves_connecting_connection_state() {
+    let (mut picker, _receiver) = session(PickerKind::OpenFile {
+        multiple: false,
+        directory: false,
+    });
+    picker.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    // 用户在动态查询完成前点击连接，进入 Connecting。
+    let effect = picker.update(SessionMessage::SidebarConnectionPressed {
+        id: NetworkConnectionId::new("nas"),
+    });
+    assert!(matches!(effect, SessionEffect::MountConnection(_)));
+    // 迟到的动态回填不得把 Connecting 覆盖回 Disconnected。
+    picker.update(SessionMessage::SidebarDynamicLoaded(Box::new(
+        sidebar_dynamic(),
+    )));
+    assert!(matches!(
+        picker.sidebar().connections[0].state,
+        NetworkMountState::Connecting
+    ));
+}
+
+#[test]
+fn sidebar_places_arriving_after_dynamic_keeps_mounted_connections() {
+    // 反序：动态回填先到（带已挂载状态），随后本地位置回填到达，应保留已挂载状态并补齐基础位置。
+    let (mut picker, _receiver) = session(PickerKind::OpenFile {
+        multiple: false,
+        directory: false,
+    });
+    let mut dynamic = sidebar_dynamic();
+    dynamic.connections[0].state = NetworkMountState::Mounted(PathBuf::from("/run/gvfs/server"));
+    picker.update(SessionMessage::SidebarDynamicLoaded(Box::new(dynamic)));
+    picker.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    assert_eq!(picker.sidebar().locations.len(), 1);
+    assert!(matches!(
+        picker.sidebar().connections[0].state,
+        NetworkMountState::Mounted(ref path) if *path == PathBuf::from("/run/gvfs/server")
+    ));
 }
 
 #[test]
@@ -154,7 +223,7 @@ fn unmounted_device_press_mounts_once_and_navigates_on_success() {
         multiple: false,
         directory: false,
     });
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(sidebar_data())));
+    load_full_sidebar(&mut session);
 
     let effect = session.update(SessionMessage::SidebarDevicePressed {
         id: StorageDeviceId::new("udisk"),
@@ -194,7 +263,7 @@ fn device_mount_failure_shows_notice_and_clears_on_next_success() {
         multiple: false,
         directory: false,
     });
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(sidebar_data())));
+    load_full_sidebar(&mut session);
 
     session.update(SessionMessage::SidebarDevicePressed {
         id: StorageDeviceId::new("udisk"),
@@ -225,9 +294,12 @@ fn locked_session() -> PickerSession {
         multiple: false,
         directory: false,
     });
-    let mut data = sidebar_data();
-    data.devices[0].locked = true;
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(data)));
+    let mut dynamic = sidebar_dynamic();
+    dynamic.devices[0].locked = true;
+    session.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    session.update(SessionMessage::SidebarDynamicLoaded(Box::new(dynamic)));
     session
 }
 
@@ -315,9 +387,12 @@ fn connection_press_navigates_mounted_and_mounts_disconnected() {
         multiple: false,
         directory: false,
     });
-    let mut data = sidebar_data();
-    data.connections[0].state = NetworkMountState::Mounted(PathBuf::from("/run/gvfs/server"));
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(data)));
+    let mut dynamic = sidebar_dynamic();
+    dynamic.connections[0].state = NetworkMountState::Mounted(PathBuf::from("/run/gvfs/server"));
+    session.update(SessionMessage::SidebarPlacesLoaded(Box::new(
+        sidebar_places(),
+    )));
+    session.update(SessionMessage::SidebarDynamicLoaded(Box::new(dynamic)));
 
     // 已挂载：直接导航挂载点。
     let effect = session.update(SessionMessage::SidebarConnectionPressed {
@@ -329,9 +404,9 @@ fn connection_press_navigates_mounted_and_mounts_disconnected() {
     ));
 
     // 未挂载：置 Connecting + 挂载效果；Connecting 期间点击忽略。
-    let mut data = sidebar_data();
-    data.connections[0].state = NetworkMountState::Disconnected;
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(data)));
+    let mut dynamic = sidebar_dynamic();
+    dynamic.connections[0].state = NetworkMountState::Disconnected;
+    session.update(SessionMessage::SidebarDynamicLoaded(Box::new(dynamic)));
     let effect = session.update(SessionMessage::SidebarConnectionPressed {
         id: NetworkConnectionId::new("nas"),
     });
@@ -368,7 +443,7 @@ fn location_press_navigates_and_records_history() {
         multiple: false,
         directory: false,
     });
-    session.update(SessionMessage::SidebarDataLoaded(Box::new(sidebar_data())));
+    load_full_sidebar(&mut session);
 
     let effect = session.update(SessionMessage::SidebarLocationPressed {
         path: PathBuf::from("/home/user"),
