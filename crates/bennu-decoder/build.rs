@@ -5,6 +5,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/image_decode/jpeg_rows.c");
     let libjpeg = pkg_config::Config::new()
         .atleast_version("1.2.1")
+        .cargo_metadata(false)
         .probe("libjpeg")
         .expect("libjpeg-turbo development files are needed (pkg-config libjpeg)");
     let mut build = cc::Build::new();
@@ -13,4 +14,10 @@ fn main() {
         build.include(include);
     }
     build.compile("bennu_jpeg_rows");
+    for path in &libjpeg.link_paths {
+        println!("cargo:rustc-link-search=native={}", path.display());
+    }
+    for lib in &libjpeg.libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
 }
