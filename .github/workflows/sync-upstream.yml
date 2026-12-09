@@ -1,0 +1,60 @@
+name: Sync Upstream (ARM64)
+
+on:
+  schedule:
+    # 每天 UTC 01:00（北京时间 09:00）自动检查上游 nsjsv/Bennu 新版本，
+    # 比 arch-arm-repo（UTC 02:00 / 北京时间 10:00）早 1 小时完成同步与发布
+    - cron: '0 1 * * *'
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: '指定同步的上游版本标签（留空则自动检测最新正式 Release）'
+        required: false
+        default: ''
+        type: string
+      force_release:
+        description: '即使当前上游版本已发布过，也强制创建新的 arm64 修订 Release'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream-arm64
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout arm64 branch
+        uses: actions/checkout@v4
+        with:
+          ref: arm64
+          fetch-depth: 0
+          # 若上游修改了 .github/workflows/*，默认 GITHUB_TOKEN 无法推送 workflow 改动；
+          # 在仓库 Secrets 中配置带 repo + workflow 权限的 SYNC_TOKEN 即可全自动同步。
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Sync upstream and publish ARM64 release
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          UPSTREAM_REPO: nsjsv/Bennu
+          FORK_REPO: ${{ github.repository }}
+          ARM64_BRANCH: arm64
+          TARGET_TAG: ${{ inputs.target_tag || '' }}
+          FORCE_RELEASE: ${{ inputs.force_release || 'false' }}
+          OPEN_ISSUE_ON_CONFLICT: 'true'
+        run: |
+          bash scripts/sync-upstream.sh
