@@ -38,7 +38,7 @@ fn run(program: &[libc::sock_filter], arch: u32, nr: u32, arguments: [u64; 6]) -
 fn decide(unix_sockets: bool, nr: i64, arguments: [u64; 6]) -> u32 {
     run(
         &program(unix_sockets),
-        AUDIT_ARCH_X86_64,
+        AUDIT_ARCH_CURRENT,
         nr as u32,
         arguments,
     )
@@ -131,24 +131,27 @@ fn terminal_injection_is_refused_and_other_ioctls_pass() {
     );
 }
 
-/// 绕过拒绝表的老办法：32 位调用入口（`int 0x80`）和 x32 调用号。
+/// 绕过拒绝表的老办法：非本架构的 32 位兼容调用入口（x86_64 的 `int 0x80` / aarch64 的 compat ARM）和 x32/高位调用号。
 #[test]
 fn other_entry_points_are_refused() {
     const AUDIT_ARCH_I386: u32 = 0x4000_0003;
-    assert_eq!(
-        run(
-            &program(false),
-            AUDIT_ARCH_I386,
-            102, /* socketcall */
-            [0; 6]
-        ),
-        REFUSE
-    );
+    const AUDIT_ARCH_ARM: u32 = 0x4000_0028;
+    for foreign_arch in [AUDIT_ARCH_I386, AUDIT_ARCH_ARM] {
+        assert_eq!(
+            run(
+                &program(false),
+                foreign_arch,
+                102, /* socketcall */
+                [0; 6]
+            ),
+            REFUSE
+        );
+    }
     let x32_socket = X32_SYSCALL_BIT | libc::SYS_socket as u32;
     assert_eq!(
         run(
             &program(false),
-            AUDIT_ARCH_X86_64,
+            AUDIT_ARCH_CURRENT,
             x32_socket,
             [libc::AF_INET as u64, 0, 0, 0, 0, 0]
         ),

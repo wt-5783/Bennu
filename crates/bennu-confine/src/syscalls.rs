@@ -55,7 +55,12 @@ const NAMESPACE_FLAGS: u32 = (libc::CLONE_NEWNS
 /// 往终端输入队列里塞字符（`TIOCSTI`）、读终端屏幕（`TIOCLINUX`）。
 const TERMINAL_INJECTION: [u32; 2] = [0x5412, 0x541C];
 
-const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+#[cfg(target_arch = "x86_64")]
+const AUDIT_ARCH_CURRENT: u32 = 0xC000_003E;
+#[cfg(target_arch = "aarch64")]
+const AUDIT_ARCH_CURRENT: u32 = 0xC000_00B7;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+compile_error!("bennu-confine seccomp filter only supports x86_64 and aarch64");
 /// x32 调用号带这一位；`-1`（调试器跳过调用）也落在这一段。
 const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 /// `struct seccomp_data` 里的位置：调用号、架构、参数（低 32 位在前）。
@@ -117,7 +122,7 @@ fn program(unix_sockets: bool) -> Vec<libc::sock_filter> {
     };
     let mut code = vec![
         Load(ARCH),
-        equal(AUDIT_ARCH_X86_64, Next, Refuse),
+        equal(AUDIT_ARCH_CURRENT, Next, Refuse),
         Load(NR),
         Jump {
             operation: libc::BPF_JGE,
