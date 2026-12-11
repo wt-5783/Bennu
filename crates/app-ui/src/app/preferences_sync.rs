@@ -115,7 +115,7 @@ impl FileBrowser {
             self.startup_custom_directory_error = None;
         }
         if before.terminal_emulator != after.terminal_emulator {
-            self.terminal_emulator = after.terminal_emulator;
+            self.terminal_emulator = after.terminal_emulator.clone();
         }
         if before.visible_column_count != after.visible_column_count {
             self.forget_column_widths();
@@ -128,6 +128,9 @@ impl FileBrowser {
             self.network_connections
                 .adopt_saved_connections(after.network_connections.clone());
             tasks.push(self.refresh_network_mount_states());
+        }
+        if before.toolbar_icons != after.toolbar_icons {
+            tasks.push(self.read_toolbar_pictures());
         }
         if before.sidebar_favorites != after.sidebar_favorites {
             tasks.push(sidebar_locations_command(

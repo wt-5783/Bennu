@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use desktop_linux::{DisplayRendererGpu, TerminalEmulator};
+use desktop_linux::{DisplayRendererGpu, TerminalChoice};
 use file_core::{SortDirection, SortField};
 
 use crate::model::{
@@ -21,6 +21,8 @@ pub(crate) use renderer_probe_cache::{
     clear_renderer_probe_cache, load_renderer_probe_cache, save_renderer_probe_cache,
     RendererProbeCacheRecord,
 };
+mod blank_double_click;
+pub(crate) use blank_double_click::BlankDoubleClick;
 pub(crate) mod column_width_adjust_mode;
 pub(crate) use column_width_adjust_mode::{
     ColumnWidthAdjustMode, DEFAULT_COLUMN_WIDTH_ADJUST_MODE,
@@ -42,9 +44,10 @@ mod settings_recovery_tests;
 mod stored_preferences;
 mod unrecognized_settings;
 pub(crate) use stored_preferences::{
-    StoredContextMenuItemEntry, StoredContextMenuLayout, StoredContextMenuLayouts,
-    StoredDockGroup, StoredFavoriteTransferDevice, StoredInfoPanel, StoredRightDock, StoredLastSearchScope, StoredListViewColumn,
-    StoredShortcutOverride, StoredUserPreferences, StoredWindowControlPlacement,
+    StoredContextMenuItemEntry, StoredContextMenuLayout, StoredContextMenuLayouts, StoredDockGroup,
+    StoredFavoriteTransferDevice, StoredInfoPanel, StoredLastSearchScope, StoredListViewColumn,
+    StoredRightDock, StoredShortcutOverride, StoredToolbarIcon, StoredToolbarIconSource,
+    StoredToolbars, StoredUserPreferences, StoredWindowControlPlacement,
     COLUMN_WIDTH_ADJUST_MODE_PER_COLUMN, COLUMN_WIDTH_ADJUST_MODE_UNIFORM,
     LAUNCH_WINDOW_POLICY_MERGE_INTO_EXISTING, LAUNCH_WINDOW_POLICY_OPEN_NEW_WINDOW,
 };
@@ -55,11 +58,11 @@ pub(crate) use user_config_loading::{
 mod user_preferences;
 pub(crate) use user_preferences::{save_user_preferences, stored_change, UserPreferences};
 
-pub(super) const CONFIG_FILE_NAME: &str = "config.toml";
+pub(super) const CONFIG_FILE_NAME: &str = file_core::app_dirs::APP_CONFIG_FILE_NAME;
 const MATUGEN_THEME_FILE_NAME: &str = "matugen.toml";
 const STATE_DATABASE_FILE_NAME: &str = "state.sqlite";
 
-pub(crate) const DEFAULT_TERMINAL_EMULATOR: TerminalEmulator = TerminalEmulator::Automatic;
+pub(crate) const DEFAULT_TERMINAL_EMULATOR: TerminalChoice = TerminalChoice::Automatic;
 pub(crate) const DEFAULT_RENDERING_GPU_PREFERENCE: RenderingGpuPreference =
     RenderingGpuPreference::DisplayGpu;
 
@@ -81,7 +84,6 @@ pub(crate) const MAX_COLUMN_WIDTH: f32 = 960.0;
 pub(crate) const MIN_VISIBLE_COLUMN_COUNT: usize = 3;
 pub(crate) const DEFAULT_VISIBLE_COLUMN_COUNT: usize = 3;
 pub(crate) const MAX_VISIBLE_COLUMN_COUNT: usize = 5;
-pub(crate) const DEFAULT_SEARCH_MAX_EXTRACT_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_ICON_GRID_SIZE: u32 = 96;
 pub(crate) const MIN_ICON_GRID_SIZE: u32 = 64;
 pub(crate) const MAX_ICON_GRID_SIZE: u32 = 192;
@@ -337,7 +339,7 @@ pub(crate) struct UserConfig {
     pub(crate) dock_shows_hovered_item: bool,
     pub(crate) sidebar_favorites: Option<Vec<SidebarFavoriteConfig>>,
     pub(crate) network_connections: Vec<SavedNetworkConnection>,
-    pub(crate) terminal_emulator: TerminalEmulator,
+    pub(crate) terminal_emulator: TerminalChoice,
     /// 内嵌终端 shell;空串 = 跟随系统登录 shell。
     pub(crate) terminal_shell: String,
     /// 界面字体家族;空串 = 跟随系统。启动时生效。
@@ -347,8 +349,8 @@ pub(crate) struct UserConfig {
     /// 正文字号（`typography::TEXT_SIZE_CHOICES` 里的一档）；整个界面按它等比缩放，马上生效。
     pub(crate) interface_text_size: u16,
     pub(crate) rendering_gpu_preference: RenderingGpuPreference,
-    pub(crate) search_content_indexing_enabled: bool,
-    pub(crate) search_max_extract_bytes: u64,
+    /// 关着就不拉起索引服务（设置「索引」页的总开关）。
+    pub(crate) search_index_enabled: bool,
     pub(crate) search_history: SearchHistory,
     pub(crate) super_box_history: crate::super_box::SuperBoxHistory,
     /// 超级输入框打开时的模式。
@@ -386,7 +388,10 @@ pub(crate) struct UserConfig {
     pub(crate) letter_mode: crate::shortcuts::LetterMode,
     pub(crate) launch_window_policy: LaunchWindowPolicy,
     pub(crate) column_width_adjust_mode: ColumnWidthAdjustMode,
+    pub(crate) blank_double_click: BlankDoubleClick,
     pub(crate) context_menus: ContextMenuPreferences,
+    pub(crate) toolbars: crate::toolbar::ToolbarLayout,
+    pub(crate) toolbar_icons: crate::toolbar::ToolbarIcons,
     /// 传输接收保存目录;None = 使用默认 ~/Downloads。
     pub(crate) transfer_download_dir: Option<PathBuf>,
     /// 本机对外设备显示名;None = 使用 hostname。
@@ -491,8 +496,7 @@ pub(crate) fn default_user_config() -> UserConfig {
         monospace_font: String::new(),
         interface_text_size: bennu_theme::typography::DEFAULT_TEXT_SIZE,
         rendering_gpu_preference: DEFAULT_RENDERING_GPU_PREFERENCE,
-        search_content_indexing_enabled: true,
-        search_max_extract_bytes: DEFAULT_SEARCH_MAX_EXTRACT_BYTES,
+        search_index_enabled: file_search::SEARCH_INDEX_ENABLED_BY_DEFAULT,
         search_history: SearchHistory::default(),
         super_box_history: Default::default(),
         super_box_mode: crate::super_box::BoxMode::Search,
@@ -519,9 +523,12 @@ pub(crate) fn default_user_config() -> UserConfig {
         save_view_state: false,
         launch_window_policy: DEFAULT_LAUNCH_WINDOW_POLICY,
         column_width_adjust_mode: DEFAULT_COLUMN_WIDTH_ADJUST_MODE,
+        blank_double_click: BlankDoubleClick::DEFAULT,
         shortcuts: ShortcutConfig::default(),
         letter_mode: crate::shortcuts::LetterMode::TypeToJump,
         context_menus: crate::model::ContextMenuPreferences::defaults(),
+        toolbars: crate::toolbar::ToolbarLayout::default(),
+        toolbar_icons: crate::toolbar::ToolbarIcons::default(),
         transfer_download_dir: None,
         transfer_device_alias: None,
         transfer_favorite_devices: Vec::new(),
@@ -557,8 +564,8 @@ pub(crate) fn ui_thread_startup_config() -> UserConfig {
         monospace_font: String::new(),
         interface_text_size: bennu_theme::typography::DEFAULT_TEXT_SIZE,
         rendering_gpu_preference: DEFAULT_RENDERING_GPU_PREFERENCE,
-        search_content_indexing_enabled: true,
-        search_max_extract_bytes: DEFAULT_SEARCH_MAX_EXTRACT_BYTES,
+        // 读到配置文件之前不碰搜索服务：这里写开，关了索引的人每次启动都会先去拉服务。
+        search_index_enabled: false,
         search_history: SearchHistory::default(),
         super_box_history: Default::default(),
         super_box_mode: crate::super_box::BoxMode::Search,
@@ -586,8 +593,11 @@ pub(crate) fn ui_thread_startup_config() -> UserConfig {
         shortcuts: ShortcutConfig::default(),
         letter_mode: crate::shortcuts::LetterMode::TypeToJump,
         context_menus: ContextMenuPreferences::defaults(),
+        toolbars: crate::toolbar::ToolbarLayout::default(),
+        toolbar_icons: crate::toolbar::ToolbarIcons::default(),
         launch_window_policy: DEFAULT_LAUNCH_WINDOW_POLICY,
         column_width_adjust_mode: DEFAULT_COLUMN_WIDTH_ADJUST_MODE,
+        blank_double_click: BlankDoubleClick::DEFAULT,
         transfer_download_dir: None,
         transfer_device_alias: None,
         transfer_favorite_devices: Vec::new(),

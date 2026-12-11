@@ -58,8 +58,8 @@ pub(crate) enum SessionEffect {
     FocusNewFolderName,
     /// 在磁盘上建这个文件夹：回信 `NewFolderCreated`。
     CreateFolder(PathBuf),
-    /// 窗口打开时两阶段并行读取侧边栏数据（本地位置/收藏 + 异步设备/网络挂载/标签），
-    /// 与每窗重解析主题同模式；回信 `SidebarPlacesLoaded` 与 `SidebarDynamicLoaded`。
+    /// 窗口打开时读侧边栏数据（位置/收藏/设备/网络连接/标签……），与每窗重解析主题同模式；
+    /// 各来源分开回信 `SidebarPartLoaded`。
     LoadSidebarData,
     /// 侧边栏设备挂载 / 解锁（先试钥匙串里存的密码）：回信 `SidebarDeviceActionFinished`。
     DeviceAction(

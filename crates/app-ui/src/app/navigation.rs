@@ -1,4 +1,4 @@
-use file_core::{sort_entries, DirectoryDiscoveryBatch, DirectoryEntry, FileKind};
+use file_core::{sort_entries, DirectoryDiscoveryBatch, DirectoryEntry};
 use iced::Task;
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
@@ -15,6 +15,13 @@ use crate::model::{
     IconGridExpansionState, ListingSource, Message, NavigationMode,
 };
 use crate::startup_trace;
+/// 「上一级」的目的地，按当前位置的种类分。
+pub(super) enum UpDestination {
+    Administrator(PathBuf),
+    Network(desktop_linux::NetworkNeighborhood),
+    Directory(PathBuf),
+}
+
 impl FileBrowser {
     /// 窗格开始一次新的目录加载，返回请求与它的取消令牌。
     pub(super) fn begin_directory_load(
@@ -452,25 +459,32 @@ impl FileBrowser {
         reload_expanded_directory_command(request, options, cancellation, shown)
     }
 
+    /// 「上一级」去哪；到顶了（根目录、网上邻居最外层、回收站）是 `None`，按钮也据此变灰。
+    pub(super) fn up_destination(&self) -> Option<UpDestination> {
+        let location = &self.tab().location;
+        if let Some(directory) = location.administrator_directory() {
+            return Some(UpDestination::Administrator(
+                directory.parent()?.to_path_buf(),
+            ));
+        }
+        if let Some(place) = location.network_neighborhood() {
+            return place.parent().map(UpDestination::Network);
+        }
+        let parent = self.tab().current_directory().and_then(Path::parent)?;
+        Some(UpDestination::Directory(parent.to_path_buf()))
+    }
+
     pub(super) fn navigate_up(&mut self) -> Task<Message> {
-        if let Some(directory) = self.tab().location.administrator_directory() {
-            return match directory.parent() {
-                Some(parent) => {
-                    self.open_as_administrator(parent.to_path_buf(), NavigationMode::RecordHistory)
-                }
-                None => Task::none(),
-            };
-        }
-        if let Some(place) = self.tab().location.network_neighborhood() {
-            return match place.parent() {
-                Some(parent) => {
-                    self.show_network_neighborhood(parent, NavigationMode::RecordHistory)
-                }
-                None => Task::none(),
-            };
-        }
-        match self.tab().current_directory().and_then(Path::parent) {
-            Some(parent) => self.navigate_to(parent.to_path_buf(), NavigationMode::RecordHistory),
+        match self.up_destination() {
+            Some(UpDestination::Administrator(parent)) => {
+                self.open_as_administrator(parent, NavigationMode::RecordHistory)
+            }
+            Some(UpDestination::Network(parent)) => {
+                self.show_network_neighborhood(parent, NavigationMode::RecordHistory)
+            }
+            Some(UpDestination::Directory(parent)) => {
+                self.navigate_to(parent, NavigationMode::RecordHistory)
+            }
             None => Task::none(),
         }
     }
@@ -552,10 +566,6 @@ impl FileBrowser {
         })
     }
 
-    pub(super) fn entry_kind_recursive(&self, path: &Path) -> Option<FileKind> {
-        self.entry_for_path(path).map(|entry| entry.kind())
-    }
-
     fn capture_directory_loading_placeholder(&self) -> Option<DirectoryLoadingPlaceholder> {
         let tab = self.tab();
         if tab.view_mode() != BrowserViewMode::List || tab.entries.is_empty() {
@@ -630,7 +640,7 @@ impl FileBrowser {
         self.hovered_sidebar = None;
         self.cursor_paste_directory = None;
         self.clear_column_interaction_context();
-        self.last_activation_click = None;
+        self.last_pointer_press = None;
         self.column_return_targets.clear();
         self.pending_keyboard_column_focus = None;
         self.pending_selection_reveal = None;
@@ -649,7 +659,7 @@ impl FileBrowser {
         self.hovered_entry = None;
         self.hovered_sidebar = None;
         self.cursor_paste_directory = None;
-        self.last_activation_click = None;
+        self.last_pointer_press = None;
         self.pending_keyboard_column_focus = None;
         self.preview_engine.clear_preview();
         self.context_menu = None;
@@ -706,7 +716,8 @@ mod ancestor_tests;
 #[cfg(test)]
 mod tests {
     use file_core::{
-        discover_directory_with_progress, DirectoryMetadataAvailability, EntryMetadata, ScanOptions,
+        discover_directory_with_progress, DirectoryMetadataAvailability, EntryMetadata, FileKind,
+        ScanOptions,
     };
 
     use super::*;
@@ -767,8 +778,6 @@ mod tests {
                     current_directory.join(format!("entry-{index:04}-{}", "界".repeat(64))),
                     FileKind::File,
                     EntryMetadata::default(),
-                    false,
-                    false,
                     false,
                 )
             })
@@ -850,8 +859,6 @@ mod tests {
             FileKind::Directory,
             EntryMetadata::default(),
             false,
-            false,
-            false,
         );
         let tab = browser.tab_mut();
         tab.choose_view_mode(BrowserViewMode::List);
@@ -863,8 +870,6 @@ mod tests {
                 abandoned.join("f.txt"),
                 FileKind::File,
                 EntryMetadata::default(),
-                false,
-                false,
                 false,
             ),
         ]

@@ -17,8 +17,8 @@ use crate::tasks::{
 };
 use crate::thumbnail_dispatch::spawn_thumbnail_tasks;
 use crate::{
-    address_focus_probe, conversion_task, phone_receive_task, sidebar_bridge, view, Message,
-    PickerDaemon,
+    address_focus_probe, conversion_task, native_window, phone_receive_task, sidebar_bridge, view,
+    Message, PickerDaemon,
 };
 
 /// 搜索框停笔多久才搜（与主程序同值）：连着打字时不每个字搜一次。
@@ -272,9 +272,9 @@ pub(crate) fn apply_session_message(
         ]),
         SessionEffect::Confirmed(paths) => {
             tracing::info!("选择完成：{} 个条目", paths.len());
-            window::close(window_id)
+            native_window::close_window(daemon, window_id)
         }
-        SessionEffect::Dismissed => window::close(window_id),
+        SessionEffect::Dismissed => native_window::close_window(daemon, window_id),
         SessionEffect::PrepareFiles(pending) => {
             let cancel = tokio_util::sync::CancellationToken::new();
             daemon.conversion_cancels.insert(window_id, cancel.clone());
@@ -323,9 +323,15 @@ pub(crate) fn apply_session_message(
             },
             move |result| Message::Session(window_id, SessionMessage::EntryRenamed { result }),
         ),
-        SessionEffect::ReadClipboard => Task::perform(read_clipboard_offer(), move |offer| {
-            Message::Session(window_id, SessionMessage::ClipboardRead(offer))
-        }),
+        SessionEffect::ReadClipboard => {
+            let clipboard = daemon
+                .natives
+                .get(&window_id)
+                .and_then(native_window::NativeWindowState::clipboard);
+            Task::perform(read_clipboard_offer(clipboard), move |offer| {
+                Message::Session(window_id, SessionMessage::ClipboardRead(offer))
+            })
+        }
         SessionEffect::SavePastedImage { path, bytes } => Task::perform(
             async move {
                 file_core::create_file_with_contents_at_available_name(path, bytes.to_vec())
@@ -439,9 +445,15 @@ fn pointer_point(
     }
 }
 
-/// 读剪贴板：文件（看过是文件夹还是文件）、图片，别的（文字、空的、读不了）都算没有。
-async fn read_clipboard_offer() -> ClipboardOffer {
-    match desktop_linux::read_desktop_clipboard().await {
+/// 读剪贴板：文件（看过是文件夹还是文件）、图片，别的（文字、空的、读不了、窗口没挂上数据设备）
+/// 都算没有。
+async fn read_clipboard_offer(
+    clipboard: Option<desktop_linux::WaylandDataDevice>,
+) -> ClipboardOffer {
+    let Some(clipboard) = clipboard else {
+        return ClipboardOffer::Nothing;
+    };
+    match desktop_linux::read_desktop_clipboard(&clipboard).await {
         Ok(Some(DesktopClipboardContent::Files(selection))) => {
             let paths = selection.paths;
             let items = tokio::task::spawn_blocking(move || existing_items(paths))

@@ -1,20 +1,23 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
-use file_core::{archive_opens_as_folder, is_supported_archive_path, EntryNameKind, FileKind};
+use file_core::{
+    archive_opens_as_folder, is_supported_archive_path, DirectoryEntry, EntryNameKind, FileKind,
+};
 use iced::Task;
 
-use super::{FileBrowser, DOUBLE_CLICK_THRESHOLD};
+use super::FileBrowser;
 
 use crate::model::{
     BrowserLocation, BrowserPaneId, BrowserViewMode, ContextMenuState, FileContextMenuExpansion,
     FileContextMenuState, FileDeleteAction, FileDragSpringSource, FileDragStationaryAction,
-    FileDropTarget, LastActivationClick, Message,
+    FileDropTarget, Message, PressSpot,
 };
 
 #[cfg(test)]
 mod activation_tests;
+#[cfg(test)]
+mod blank_double_click_tests;
 mod clipboard;
 // 高级新建文件夹复用同一收纳谓词，与「用选中项新建文件夹」同语义。
 pub(in crate::app) use clipboard::gather_sources_in_directory;
@@ -34,6 +37,7 @@ mod keyboard_movement;
 pub(in crate::app) use keyboard_movement::letter_input_deadline;
 mod keyboard_navigation;
 mod marquee;
+mod pointer_press;
 pub(in crate::app) use marquee::MarqueeApplied;
 mod menu_state;
 mod range_selection;
@@ -44,10 +48,10 @@ mod selected_entries;
 #[cfg(test)]
 mod summary_tests;
 // spring_open 的 tick 间隔常量由 app.rs 的 subscription 引用。
+mod display_order;
 pub(super) mod spring_open;
 #[cfg(test)]
 mod tests;
-mod display_order;
 use display_order::RangeSource;
 #[cfg(test)]
 mod wayland_drop;
@@ -123,17 +127,7 @@ impl FileBrowser {
         let was_selected = self.is_path_selected(&path);
         let rename_command = self.commit_rename_if_active();
 
-        let now = Instant::now();
-        let has_selection_modifier =
-            self.keyboard_modifiers.control() || self.keyboard_modifiers.shift();
-        let is_double_click = !has_selection_modifier
-            && self
-                .last_activation_click
-                .as_ref()
-                .is_some_and(|last_activation_click| {
-                    last_activation_click.path == path
-                        && now.duration_since(last_activation_click.at) <= DOUBLE_CLICK_THRESHOLD
-                });
+        let is_double_click = self.press_completes_double_click(PressSpot::Entry(path.clone()));
         let mut drag_start_command = Task::none();
 
         if self.keyboard_modifiers.shift() {
@@ -166,15 +160,6 @@ impl FileBrowser {
             drag_start_command =
                 self.start_file_drag(path.clone(), stationary_action, column_directories_snapshot);
         }
-
-        self.last_activation_click = if has_selection_modifier {
-            None
-        } else {
-            Some(LastActivationClick {
-                path: path.clone(),
-                at: now,
-            })
-        };
 
         let action_command = if is_double_click {
             self.drag_selection_anchor = None;
@@ -545,7 +530,7 @@ impl FileBrowser {
     }
 
     fn update_open_column_directory_for_entry(&mut self, path: &Path) {
-        let next_directory = match self.entry_kind(path) {
+        let next_directory = match self.followed_entry_kind(path) {
             Some(FileKind::Directory) => Some(path.to_path_buf()),
             _ => path.parent().map(Path::to_path_buf),
         };
@@ -638,20 +623,22 @@ impl FileBrowser {
             .find(|column_directory| column_directory == directory)
     }
 
-    pub(super) fn entry_kind(&self, path: &Path) -> Option<FileKind> {
-        self.entry_kind_recursive(path)
+    /// 条目当什么用（链接按它指向的东西，见 `DirectoryEntry::followed_kind`）：打开、预览、菜单、改名
+    /// 拆不拆扩展名都按它。没加载到的条目是 `None`。
+    pub(super) fn followed_entry_kind(&self, path: &Path) -> Option<FileKind> {
+        self.entry_for_path(path).map(DirectoryEntry::followed_kind)
     }
 
     /// 给副本、链接起首选名时的类型：目录不拆扩展名。没加载到的条目按文件处理。
     pub(super) fn entry_name_kind(&self, path: &Path) -> EntryNameKind {
-        self.entry_kind(path)
+        self.followed_entry_kind(path)
             .map_or(EntryNameKind::File, EntryNameKind::from)
     }
 
-    /// 条目是否按目录对待：真实目录，或当文件夹用的压缩包（外壳不算；多栏单击、
+    /// 条目是否按目录对待：真实目录、指向目录的链接，或当文件夹用的压缩包（外壳不算；多栏单击、
     /// 列表展开、键盘下钻共用这一判定）。
     pub(crate) fn entry_acts_as_directory(&self, path: &Path) -> bool {
-        self.entry_kind(path) == Some(FileKind::Directory) || archive_opens_as_folder(path)
+        self.followed_entry_kind(path) == Some(FileKind::Directory) || archive_opens_as_folder(path)
     }
 
     /// 选中集合中的压缩包条目（真实目录语义），供解压菜单批量消费。
@@ -678,12 +665,14 @@ impl FileBrowser {
     ) -> Option<PathBuf> {
         let pane = self.pane_view(pane_id)?;
         let entry_kind = match pane.view_mode {
-            BrowserViewMode::Icons if pane_id == self.active_pane_id() => self.entry_kind(path),
+            BrowserViewMode::Icons if pane_id == self.active_pane_id() => {
+                self.followed_entry_kind(path)
+            }
             BrowserViewMode::Icons => pane
                 .entries
                 .iter()
                 .find(|entry| entry.path() == path)
-                .map(|entry| entry.kind()),
+                .map(DirectoryEntry::followed_kind),
             BrowserViewMode::Columns | BrowserViewMode::List => pane
                 .entries
                 .iter()
@@ -693,7 +682,7 @@ impl FileBrowser {
                         .flat_map(|expanded| expanded.entries.iter()),
                 )
                 .find(|entry| entry.path() == path)
-                .map(|entry| entry.kind()),
+                .map(DirectoryEntry::followed_kind),
         };
 
         if entry_kind == Some(FileKind::Directory) {
@@ -829,6 +818,18 @@ impl FileBrowser {
 
     pub(super) fn active_file_selection(&self) -> Vec<PathBuf> {
         self.selected_paths_for_operation()
+    }
+
+    /// `active_file_selection()` 非空，但不收集、不排序：工具栏每画一次都要问，
+    /// 成本不能随选中数增长（找到第一个还显示着的选中项就停）。
+    pub(super) fn has_active_file_selection(&self) -> bool {
+        let tab = self.tab();
+        tab.selected.is_some()
+            || self.display_order().is_some_and(|order| {
+                tab.selected_paths
+                    .iter()
+                    .any(|path| order.key(path).is_some())
+            })
     }
 
     fn file_delete_action_for_selection(&self) -> FileDeleteAction {

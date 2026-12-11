@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use bennu_state::{BrowserSessionStore, StateDatabase, UserSettingsStore};
 use desktop_linux::{
-    open_path_with_application, open_path_with_terminal_emulator, open_terminal_at_directory,
-    open_url, open_video_from, open_with_applications, read_desktop_clipboard,
-    write_file_clipboard, FileClipboardSelection, OpenWithLaunchMode, TerminalEmulator,
+    installed_terminals, open_terminal_at_directory, open_url, read_desktop_clipboard,
+    FileClipboardError, TerminalChoice, WaylandDataDevice,
 };
 use file_core::{
     check_transfer_conflicts as check_core_transfer_conflicts,
@@ -45,7 +44,14 @@ mod browser_session;
 mod config_persistence;
 pub(crate) use config_persistence::{save_app_config_command, save_user_preferences_command};
 mod file_chooser;
+use file_chooser::choose_file;
 pub(crate) use file_chooser::{choose_directory, choose_picture};
+mod open_with;
+pub(crate) use open_with::{
+    application_icons_command, choose_program_command, open_with_default_program,
+    open_with_launch_command, open_with_listing_command, other_applications_command,
+    plan_default_openings,
+};
 mod directory_loading;
 pub(crate) use directory_loading::{
     load_directory_command, load_expanded_directory_command, reload_directory_command,
@@ -84,12 +90,14 @@ pub(crate) use search::{
     directory_fallback_search_command, search_command, search_once,
     search_with_scope_root_check_command,
 };
+mod search_index_switch;
+pub(crate) use search_index_switch::turn_off_search_index_command;
 mod search_service;
 mod search_service_endpoint;
 mod search_service_recovery;
 mod search_service_systemd;
 pub(crate) use search_service::{
-    configure_search_paths_command, ensure_search_service_command,
+    busiest_directories_command, configure_search_paths_command, ensure_search_service_command,
     read_directory_fallback_preferences, search_path_configuration_command,
     search_path_directory_chooser_command, search_service_status_command,
 };
@@ -185,14 +193,14 @@ pub(crate) fn path_suggestions_command(request: AddressSuggestionRequest) -> Tas
     )
 }
 
-pub(crate) fn thumbnail_batch_command(
-    cache_dir: PathBuf,
-    works: Vec<ThumbnailWork>,
-) -> Task<Message> {
-    Task::perform(
-        load_thumbnail_batch(cache_dir, works),
-        Message::ThumbnailBatchLoaded,
-    )
+/// 每张缩略图一个任务，做完一张回来一张（见 `FileBrowser::accept_thumbnail`）。
+pub(crate) fn thumbnail_commands(cache_dir: PathBuf, works: Vec<ThumbnailWork>) -> Task<Message> {
+    Task::batch(works.into_iter().map(|work| {
+        Task::perform(
+            load_thumbnail(cache_dir.clone(), work),
+            Message::ThumbnailLoaded,
+        )
+    }))
 }
 
 /// 关于页的开源仓库链接；点击后交给系统默认浏览器。
@@ -209,10 +217,7 @@ pub(crate) fn open_about_repository_link_command() -> Task<Message> {
     )
 }
 
-pub(crate) fn open_file_command(
-    path: PathBuf,
-    terminal_emulator: TerminalEmulator,
-) -> Task<Message> {
+pub(crate) fn open_file_command(path: PathBuf, terminal: TerminalChoice) -> Task<Message> {
     // 包内成员：先物化为临时文件再交给系统打开；虚拟路径本身
     // 对外部程序无意义。
     if file_core::archive_path_identity(&path) == file_core::ArchivePathIdentity::InsideArchive {
@@ -230,13 +235,9 @@ pub(crate) fn open_file_command(
                 )
                 .await
                 {
-                    Ok(materialized) => {
-                        let outcome =
-                            open_path_with_terminal_emulator(materialized, terminal_emulator)
-                                .await
-                                .map_err(|error| error.to_string());
-                        MemberOpenOutcome::Opened(outcome)
-                    }
+                    Ok(materialized) => MemberOpenOutcome::Opened(
+                        open_with_default_program(materialized, &terminal).await,
+                    ),
                     Err(file_core::FileError::ArchivePasswordRequired { .. }) => {
                         MemberOpenOutcome::PasswordRequired {
                             invalid_retry: false,
@@ -269,9 +270,7 @@ pub(crate) fn open_file_command(
             if let Some(url) = web_link_file(&path).await {
                 return open_url(&url).await.map_err(|error| error.to_string());
             }
-            open_path_with_terminal_emulator(path, terminal_emulator)
-                .await
-                .map_err(|error| error.to_string())
+            open_with_default_program(path, &terminal).await
         },
         move |result| Message::OpenFileFinished(opened_path.clone(), result),
     )
@@ -281,15 +280,11 @@ pub(crate) fn open_file_command(
 pub(crate) fn open_video_from_command(
     path: PathBuf,
     position: Duration,
-    terminal_emulator: TerminalEmulator,
+    terminal: TerminalChoice,
 ) -> Task<Message> {
     let opened_path = path.clone();
     Task::perform(
-        async move {
-            open_video_from(path, position, terminal_emulator)
-                .await
-                .map_err(|error| error.to_string())
-        },
+        async move { open_with::open_video_with_default_program(path, position, &terminal).await },
         move |result| Message::OpenFileFinished(opened_path.clone(), result),
     )
 }
@@ -308,42 +303,17 @@ async fn web_link_file(path: &Path) -> Option<String> {
     desktop_linux::web_link_of_desktop_entry(&text)
 }
 
-pub(crate) fn open_with_applications_command(path: PathBuf) -> Task<Message> {
-    let requested_path = path.clone();
+pub(crate) fn installed_terminals_command() -> Task<Message> {
     Task::perform(
-        async move {
-            open_with_applications(path, bennu_localization::current_language().locale_tags())
-                .await
-                .map_err(|error| error.to_string())
-        },
-        move |applications| {
-            Message::OpenWithApplicationsLoaded(requested_path.clone(), applications)
-        },
+        installed_terminals(bennu_localization::current_language().locale_tags()),
+        Message::InstalledTerminalsRead,
     )
 }
 
-pub(crate) fn open_with_application_command(
-    path: PathBuf,
-    desktop_id: String,
-    launch_mode: OpenWithLaunchMode,
-) -> Task<Message> {
+pub(crate) fn open_terminal_command(directory: PathBuf, terminal: TerminalChoice) -> Task<Message> {
     Task::perform(
         async move {
-            open_path_with_application(path, desktop_id, launch_mode)
-                .await
-                .map_err(|error| error.to_string())
-        },
-        Message::OpenWithApplicationFinished,
-    )
-}
-
-pub(crate) fn open_terminal_command(
-    directory: PathBuf,
-    terminal_emulator: TerminalEmulator,
-) -> Task<Message> {
-    Task::perform(
-        async move {
-            open_terminal_at_directory(directory, terminal_emulator)
+            open_terminal_at_directory(directory, &terminal)
                 .await
                 .map_err(|error| error.to_string())
         },
@@ -373,18 +343,9 @@ pub(crate) fn open_new_window_command(directory: PathBuf) -> Task<Message> {
     )
 }
 
-pub(crate) fn write_file_clipboard_command(selection: FileClipboardSelection) -> Task<Message> {
-    Task::perform(
-        async move {
-            write_file_clipboard(selection)
-                .await
-                .map_err(|error| error.to_string())
-        },
-        Message::FileClipboardWriteFinished,
-    )
-}
-
+/// `clipboard` 是 `None` 时（X11、主窗口还没挂上数据设备）读不了，粘贴退回本程序记着的那一批。
 pub(crate) fn read_desktop_clipboard_command(
+    clipboard: Option<WaylandDataDevice>,
     paste_target: LandingFolder,
     fallback_operation: Option<PendingOperation>,
 ) -> Task<Message> {
@@ -392,14 +353,13 @@ pub(crate) fn read_desktop_clipboard_command(
     let issued_fallback = fallback_operation.clone();
     Task::perform(
         async move {
-            read_desktop_clipboard()
-                .await
-                .map_err(|error| error.to_string())
+            let clipboard = clipboard.ok_or(FileClipboardError::Unavailable)?;
+            read_desktop_clipboard(&clipboard).await
         },
         move |content| Message::DesktopClipboardReadFinished {
             paste_target: issued_target.clone(),
             fallback_operation: issued_fallback.clone(),
-            content,
+            content: content.map_err(|error| error.to_string()),
         },
     )
 }
@@ -659,56 +619,23 @@ async fn persist_column_width_overrides(
     .map_err(|error| error.to_string())
 }
 
-async fn load_thumbnail_batch(
-    cache_dir: PathBuf,
-    works: Vec<ThumbnailWork>,
-) -> Vec<ThumbnailLoadOutcome> {
-    let mut handles = Vec::with_capacity(works.len());
-    for work in works {
-        let task_cache_dir = cache_dir.clone();
-        let fallback_work = work.clone();
-        let handle = tokio::spawn(async move {
-            let outcome = match work.load_policy {
-                ThumbnailLoadPolicy::LoadOrGenerate => {
-                    match thumbnails::load_or_generate_thumbnail(
-                        task_cache_dir,
-                        work.request.clone(),
-                    )
-                    .await
-                    {
-                        Ok(thumbnail) => ThumbnailLoadResult::Ready(thumbnail),
-                        Err(error) => ThumbnailLoadResult::Failed(error.to_string()),
-                    }
-                }
-                ThumbnailLoadPolicy::CacheOnly => {
-                    match thumbnails::load_cached_thumbnail(task_cache_dir, work.request.clone())
-                        .await
-                    {
-                        Ok(Some(thumbnail)) => ThumbnailLoadResult::Ready(thumbnail),
-                        Ok(None) => ThumbnailLoadResult::CacheMiss,
-                        Err(error) => ThumbnailLoadResult::Failed(error.to_string()),
-                    }
-                }
-            };
-            ThumbnailLoadOutcome {
-                work,
-                result: outcome,
+async fn load_thumbnail(cache_dir: PathBuf, work: ThumbnailWork) -> ThumbnailLoadOutcome {
+    let result = match work.load_policy {
+        ThumbnailLoadPolicy::LoadOrGenerate => {
+            match thumbnails::load_or_generate_thumbnail(cache_dir, work.request.clone()).await {
+                Ok(thumbnail) => ThumbnailLoadResult::Ready(thumbnail),
+                Err(error) => ThumbnailLoadResult::Failed(error.to_string()),
             }
-        });
-        handles.push((fallback_work, handle));
-    }
-
-    let mut outcomes = Vec::with_capacity(handles.len());
-    for (fallback_work, handle) in handles {
-        match handle.await {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(error) => outcomes.push(ThumbnailLoadOutcome {
-                work: fallback_work,
-                result: ThumbnailLoadResult::Failed(format!("thumbnail task failed: {error}")),
-            }),
         }
-    }
-    outcomes
+        ThumbnailLoadPolicy::CacheOnly => {
+            match thumbnails::load_cached_thumbnail(cache_dir, work.request.clone()).await {
+                Ok(Some(thumbnail)) => ThumbnailLoadResult::Ready(thumbnail),
+                Ok(None) => ThumbnailLoadResult::CacheMiss,
+                Err(error) => ThumbnailLoadResult::Failed(error.to_string()),
+            }
+        }
+    };
+    ThumbnailLoadOutcome { work, result }
 }
 
 async fn load_sidebar_locations(

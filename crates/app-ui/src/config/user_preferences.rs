@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use bennu_preview::preview_config::{StoredPreviewExtensionRules, StoredPreviewPreferences};
 use bennu_sidebar::{StoredNetworkConnection, StoredSidebarFavorite};
 use bennu_state::{PreferencesChange, StoreResult, StoredPath, UserSettingsStore};
-use desktop_linux::TerminalEmulator;
+use desktop_linux::TerminalChoice;
 
 use super::app_config::AppConfig;
 use super::convert_defaults::StoredConvertDefaults;
@@ -59,7 +59,7 @@ pub(crate) struct UserPreferences {
     pub(crate) dock_shows_hovered_item: bool,
     pub(crate) sidebar_favorites: Option<Vec<SidebarFavoriteConfig>>,
     pub(crate) network_connections: Vec<SavedNetworkConnection>,
-    pub(crate) terminal_emulator: TerminalEmulator,
+    pub(crate) terminal_emulator: TerminalChoice,
     pub(crate) terminal_shell: String,
     pub(crate) interface_font: String,
     pub(crate) monospace_font: String,
@@ -78,6 +78,7 @@ pub(crate) struct UserPreferences {
     pub(crate) startup_location_policy: StartupLocationPolicy,
     pub(crate) launch_window_policy: LaunchWindowPolicy,
     pub(crate) column_width_adjust_mode: ColumnWidthAdjustMode,
+    pub(crate) blank_double_click: super::BlankDoubleClick,
     pub(crate) startup_custom_directory: PathBuf,
     pub(crate) save_view_state: bool,
     pub(crate) shortcuts: ShortcutConfig,
@@ -93,6 +94,8 @@ pub(crate) struct UserPreferences {
     pub(crate) hand_pointer_on_controls: bool,
     pub(crate) file_icon_style: FileIconStyle,
     pub(crate) context_menus: ContextMenuPreferences,
+    pub(crate) toolbars: crate::toolbar::ToolbarLayout,
+    pub(crate) toolbar_icons: crate::toolbar::ToolbarIcons,
     pub(crate) transfer_download_dir: Option<PathBuf>,
     pub(crate) transfer_device_alias: Option<String>,
     pub(crate) transfer_favorite_devices: Vec<FavoriteTransferDevice>,
@@ -123,7 +126,7 @@ impl UserPreferences {
             dock_shows_hovered_item: config.dock_shows_hovered_item,
             sidebar_favorites: config.sidebar_favorites.clone(),
             network_connections: config.network_connections.clone(),
-            terminal_emulator: config.terminal_emulator,
+            terminal_emulator: config.terminal_emulator.clone(),
             terminal_shell: config.terminal_shell.clone(),
             interface_font: config.interface_font.clone(),
             monospace_font: config.monospace_font.clone(),
@@ -142,6 +145,7 @@ impl UserPreferences {
             startup_location_policy: config.startup_location_policy,
             launch_window_policy: config.launch_window_policy,
             column_width_adjust_mode: config.column_width_adjust_mode,
+            blank_double_click: config.blank_double_click.clone(),
             startup_custom_directory: config.startup_custom_directory.clone(),
             save_view_state: config.startup_location_policy.saves_view_state(),
             shortcuts: config.shortcuts.clone(),
@@ -157,6 +161,8 @@ impl UserPreferences {
             hand_pointer_on_controls: config.hand_pointer_on_controls,
             file_icon_style: config.file_icon_style,
             context_menus: config.context_menus.clone(),
+            toolbars: config.toolbars.clone(),
+            toolbar_icons: config.toolbar_icons.clone(),
             transfer_download_dir: config.transfer_download_dir.clone(),
             transfer_device_alias: config.transfer_device_alias.clone(),
             transfer_favorite_devices: config.transfer_favorite_devices.clone(),
@@ -186,7 +192,7 @@ impl UserPreferences {
         config.dock_shows_hovered_item = self.dock_shows_hovered_item;
         config.sidebar_favorites = self.sidebar_favorites.clone();
         config.network_connections = self.network_connections.clone();
-        config.terminal_emulator = self.terminal_emulator;
+        config.terminal_emulator = self.terminal_emulator.clone();
         config.terminal_shell = self.terminal_shell.clone();
         config.interface_font = self.interface_font.clone();
         config.monospace_font = self.monospace_font.clone();
@@ -205,6 +211,7 @@ impl UserPreferences {
         config.startup_location_policy = self.startup_location_policy;
         config.launch_window_policy = self.launch_window_policy;
         config.column_width_adjust_mode = self.column_width_adjust_mode;
+        config.blank_double_click = self.blank_double_click.clone();
         config.startup_custom_directory = self.startup_custom_directory.clone();
         config.save_view_state = self.startup_location_policy.saves_view_state();
         config.shortcuts = self.shortcuts.clone();
@@ -220,6 +227,8 @@ impl UserPreferences {
         config.hand_pointer_on_controls = self.hand_pointer_on_controls;
         config.file_icon_style = self.file_icon_style;
         config.context_menus = self.context_menus.clone();
+        config.toolbars = self.toolbars.clone();
+        config.toolbar_icons = self.toolbar_icons.clone();
         config.transfer_download_dir = self.transfer_download_dir.clone();
         config.transfer_device_alias = self.transfer_device_alias.clone();
         config.transfer_favorite_devices = self.transfer_favorite_devices.clone();
@@ -305,6 +314,7 @@ impl UserPreferences {
         stored.startup_location = self.startup_location_policy.config_value().to_owned();
         stored.launch_window_policy = self.launch_window_policy.config_value().to_owned();
         stored.column_width_adjust_mode = self.column_width_adjust_mode.config_value().to_owned();
+        stored.blank_double_click = Some(self.blank_double_click.config_value());
         stored.startup_custom_directory = StoredPath::from_path(&self.startup_custom_directory);
         stored.save_view_state = self.startup_location_policy.saves_view_state();
         stored.shortcut_overrides = Some(stored_shortcut_overrides(&self.shortcuts));
@@ -326,6 +336,7 @@ impl UserPreferences {
         stored.hand_pointer_on_controls = Some(self.hand_pointer_on_controls);
         stored.file_icon_style = Some(self.file_icon_style.config_value().to_owned());
         stored.context_menu_layouts = Some(stored_context_menu_layouts(&self.context_menus));
+        stored.toolbars = stored_toolbars(&self.toolbars, &self.toolbar_icons);
         stored.transfer_download_dir = self
             .transfer_download_dir
             .as_ref()
@@ -381,6 +392,8 @@ impl UserPreferences {
         );
         let context_menus =
             context_menu_preferences_from_stored(&stored, &default_preferences, &mut unrecognized);
+        let (toolbars, toolbar_icons) =
+            toolbars_from_stored(&stored, &default_preferences, &mut unrecognized);
         let columns_view_density = stored
             .columns_view_density
             .map(ViewDensityLevel::from_index)
@@ -457,7 +470,7 @@ impl UserPreferences {
             ),
             terminal_emulator: unrecognized.value_or_default(
                 "terminal_emulator",
-                TerminalEmulator::from_config_value(&stored.terminal_emulator),
+                TerminalChoice::from_config_value(&stored.terminal_emulator),
                 default_preferences.terminal_emulator,
             ),
             terminal_shell: stored
@@ -510,6 +523,15 @@ impl UserPreferences {
                 ColumnWidthAdjustMode::from_config_value(&stored.column_width_adjust_mode),
                 default_preferences.column_width_adjust_mode,
             ),
+            // None = 旧版本数据，用默认值。
+            blank_double_click: match stored.blank_double_click.as_deref() {
+                None => default_preferences.blank_double_click.clone(),
+                Some(value) => unrecognized.value_or_default(
+                    "blank_double_click",
+                    super::BlankDoubleClick::from_config_value(value),
+                    default_preferences.blank_double_click.clone(),
+                ),
+            },
             startup_custom_directory: stored.startup_custom_directory.to_path_buf(),
             save_view_state: startup_location_policy.saves_view_state(),
             shortcuts,
@@ -564,6 +586,8 @@ impl UserPreferences {
                 ),
             },
             context_menus,
+            toolbars,
+            toolbar_icons,
             transfer_download_dir: stored
                 .transfer_download_dir
                 .as_ref()
@@ -776,7 +800,9 @@ fn stored_window_controls(
 mod context_menu_storage;
 use context_menu_storage::{context_menu_preferences_from_stored, stored_context_menu_layouts};
 mod shortcut_storage;
+mod toolbar_storage;
 use shortcut_storage::{shortcut_config_from_stored, stored_shortcut_overrides};
+use toolbar_storage::{stored_toolbars, toolbars_from_stored};
 mod right_dock_storage;
 use right_dock_storage::{
     info_panel_from_stored, info_panel_to_stored, right_dock_from_stored, right_dock_to_stored,

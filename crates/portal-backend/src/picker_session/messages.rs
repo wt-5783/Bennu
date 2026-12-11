@@ -224,7 +224,7 @@ pub(crate) enum SessionMessage {
         viewport: ScrollbarViewport,
         motion: ScrollMotion,
     },
-    /// 这些条目的扩展属性读完了（读到了标签或文件夹样式才发）。
+    /// 这些条目的扩展属性读完了（读到了标签、文件夹样式或封面才发）。
     EntryAttributesRead {
         paths: Vec<PathBuf>,
     },
@@ -235,10 +235,8 @@ pub(crate) enum SessionMessage {
         /// `Ok(None)`：只读缓存的预览档位请求没命中。
         outcome: Result<Option<CachedThumbnail>, ThumbnailLoadFailed>,
     },
-    /// 第一阶段侧边栏本地数据回填（基础位置、收藏、智能文件夹、已存连接列表）。
-    SidebarPlacesLoaded(Box<super::sidebar::PickerSidebarPlaces>),
-    /// 第二阶段侧边栏动态数据回填（存储设备、网络挂载状态、搜索标签、运行中 Bennu 目录）。
-    SidebarDynamicLoaded(Box<super::sidebar::PickerSidebarDynamic>),
+    /// 侧边栏一个来源的数据回来了（窗口打开时各来源分开读）。
+    SidebarPartLoaded(Box<super::sidebar::SidebarPart>),
     /// 点击位置/收藏行：导航到对应目录。
     SidebarLocationPressed {
         path: std::path::PathBuf,
@@ -249,8 +247,13 @@ pub(crate) enum SessionMessage {
     SidebarSmartFolderPressed {
         query: String,
     },
+    /// 标签行：带着这一支标签的。
     SidebarTagPressed {
-        tag: file_core::Tag,
+        filter: file_search::TagFilter,
+    },
+    /// 标签行右边的箭头：展开或收起它的下层（`TagTreeRow::key`）。
+    SidebarTagFoldToggled {
+        key: String,
     },
     SidebarDevicePressed {
         id: desktop_linux::StorageDeviceId,

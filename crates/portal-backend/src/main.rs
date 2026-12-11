@@ -22,6 +22,7 @@ mod session_dispatch;
 mod sidebar_bridge;
 mod sidebar_settings;
 mod subscriptions;
+mod system_clipboard;
 mod tasks;
 mod theme;
 mod thumbnail_dispatch;
@@ -145,10 +146,6 @@ fn update(daemon: &mut PickerDaemon, message: Message) -> Task<Message> {
         Message::NativeWindowLoaded { window, native } => {
             native_window::native_window_loaded(daemon, window, native)
         }
-        Message::ParentAttached { window, link } => {
-            native_window::parent_attached(daemon, window, link);
-            Task::none()
-        }
         Message::ConversionEncodersProbed(encoders) => {
             let ready = daemon
                 .windows
@@ -163,6 +160,7 @@ fn update(daemon: &mut PickerDaemon, message: Message) -> Task<Message> {
             daemon.conversion_encoders = EncoderProbe::Ready(encoders);
             Task::batch(ready)
         }
+        Message::WindowCloseRequested(window_id) => native_window::close_window(daemon, window_id),
         Message::WindowClosed(window_id) => {
             // 先关会话（要记下窗口大小），再忘掉窗口框的簿记。
             close_picker_window(daemon, window_id);
@@ -380,6 +378,7 @@ fn main() {
     bennu_theme::font_families::adopt_font_families(&fonts.interface_font, &fonts.monospace_font);
     bennu_preview::svg_fonts::share_interface_fonts();
     let interface_scale = fonts.interface_scale();
+    system_clipboard::use_wayland_data_device();
     let result = iced::daemon(boot, update, view_picker)
         .title(daemon_title)
         .settings(iced::Settings {

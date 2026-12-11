@@ -215,6 +215,12 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Earlier", "更早"),
     // 确认框、拖放、打开方式
     ("Delete Permanently?", "要永久删除吗？"),
+    ("Open All Files?", "要打开全部文件吗？"),
+    (
+        "This will open %1 separate windows.",
+        "这会打开 %1 个窗口。",
+    ),
+    ("Open All", "全部打开"),
     (
         "Delete %1 from Trash permanently? This cannot be undone.",
         "要从回收站永久删除 %1 吗？此操作无法撤销。",
@@ -262,9 +268,23 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("%1 folders", "%1 个文件夹"),
     ("%1 folders, %2 files", "%1 个文件夹，%2 个文件"),
     ("Open With", "打开方式"),
+    ("Open %1 Items", "打开 %1 个项目"),
     ("Default open failed: %1", "默认打开失败：%1"),
-    ("Loading applications...", "正在加载应用程序..."),
-    ("Set as default application", "设为默认应用程序"),
+    ("Loading applications...", "正在读取程序..."),
+    (
+        "Search applications or type a command",
+        "搜索程序，或输入命令",
+    ),
+    ("Choose a Program", "选择程序"),
+    ("Default Application", "默认程序"),
+    ("Recommended Applications", "推荐程序"),
+    ("Related Applications", "相关程序"),
+    ("Other Applications", "其他程序"),
+    ("Show All Applications", "显示全部程序"),
+    ("No applications found", "没有找到程序"),
+    ("Run command: %1", "运行命令：%1"),
+    ("Run the command in a terminal", "在终端里运行命令"),
+    ("Set as default application", "设为默认程序"),
     ("%1 (default)", "%1（默认）"),
     // 标签
     ("Tags", "标签"),

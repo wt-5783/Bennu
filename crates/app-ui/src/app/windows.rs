@@ -6,7 +6,7 @@ use iced::{event, mouse, window, Rectangle, Size, Task};
 use super::auxiliary_window::AuxiliaryWindow;
 use super::FileBrowser;
 use crate::app::smooth_scroll::smooth_scroll_id;
-use crate::model::{Message, ScrollbarRegion, SettingsCategory, SettingsSubpage};
+use crate::model::{ContextMenuState, Message, ScrollbarRegion, SettingsCategory, SettingsSubpage};
 use crate::view::{address_input_id, rename_input_id};
 use bennu_preview::window_shell::{open_child_window, HEADER_BAR_HEIGHT};
 
@@ -45,28 +45,29 @@ const MAIN_WINDOW_APP_ID: &str = "bennu";
 const SETTINGS_WINDOW_APP_ID: &str = "bennu-settings";
 const PROPERTIES_WINDOW_APP_ID: &str = "bennu-properties";
 const TRANSFER_WINDOW_APP_ID: &str = "bennu-transfer";
-/// 预览窗口的宿主身份：app id 与启动图标是 app-ui 进程属性，开窗
-/// Settings 由引擎按此身份构造。
-pub(crate) fn preview_window_identity() -> PreviewWindowIdentity {
+/// 预览窗口的宿主身份：app id 与窗口图标是 app-ui 进程属性，开窗
+/// Settings 由引擎按此身份构造；图标随界面深浅换（`sync_window_icons`）。
+pub(crate) fn preview_window_identity(icon: Option<window::Icon>) -> PreviewWindowIdentity {
     PreviewWindowIdentity {
         app_id: "bennu-preview".to_owned(),
-        icon: crate::app_icon::startup_window_icon(),
+        icon,
     }
 }
 
-pub(super) fn main_window_settings() -> window::Settings {
+pub(super) fn main_window_settings(icon: Option<window::Icon>) -> window::Settings {
     let mut settings = window::Settings {
         size: Size::new(MAIN_WINDOW_INITIAL_WIDTH, MAIN_WINDOW_INITIAL_HEIGHT),
         decorations: false,
-        exit_on_close_request: true,
+        // 关闭请求交给退出流程：拖放线程借着这个窗口，要先停下它才能关，不能让 winit 直接关。
+        exit_on_close_request: false,
         ..window::Settings::default()
     };
     settings.platform_specific.application_id = MAIN_WINDOW_APP_ID.to_owned();
-    settings.icon = crate::app_icon::startup_window_icon();
+    settings.icon = icon;
     settings
 }
 
-fn settings_window_settings() -> window::Settings {
+fn settings_window_settings(icon: Option<window::Icon>) -> window::Settings {
     let mut settings = window::Settings {
         size: Size::new(
             DEFAULT_SETTINGS_WIDTH,
@@ -81,11 +82,11 @@ fn settings_window_settings() -> window::Settings {
         ..window::Settings::default()
     };
     settings.platform_specific.application_id = SETTINGS_WINDOW_APP_ID.to_owned();
-    settings.icon = crate::app_icon::startup_window_icon();
+    settings.icon = icon;
     settings
 }
 
-fn properties_window_settings() -> window::Settings {
+fn properties_window_settings(icon: Option<window::Icon>) -> window::Settings {
     let mut settings = window::Settings {
         size: Size::new(
             DEFAULT_PROPERTIES_WIDTH,
@@ -100,11 +101,11 @@ fn properties_window_settings() -> window::Settings {
         ..window::Settings::default()
     };
     settings.platform_specific.application_id = PROPERTIES_WINDOW_APP_ID.to_owned();
-    settings.icon = crate::app_icon::startup_window_icon();
+    settings.icon = icon;
     settings
 }
 
-fn transfer_window_settings() -> window::Settings {
+fn transfer_window_settings(icon: Option<window::Icon>) -> window::Settings {
     let mut settings = window::Settings {
         size: Size::new(
             DEFAULT_TRANSFER_WIDTH,
@@ -120,7 +121,7 @@ fn transfer_window_settings() -> window::Settings {
         ..window::Settings::default()
     };
     settings.platform_specific.application_id = TRANSFER_WINDOW_APP_ID.to_owned();
-    settings.icon = crate::app_icon::startup_window_icon();
+    settings.icon = icon;
     settings
 }
 
@@ -242,18 +243,22 @@ impl FileBrowser {
         ])
     }
 
-    /// 设置窗口正在显示的那一页（分类 + 二级页）要先读的数据：搜索服务状态、日志、装了的字体。
+    /// 设置窗口正在显示的那一页（分类 + 二级页）要先读的数据：搜索服务状态、日志、装了的字体和终端。
     /// 打开窗口、换分类、进二级页都走这里，“哪页要什么”只写在这一处。
     fn refresh_visible_settings_page(&mut self) -> Task<Message> {
         match (self.selected_settings_category, &self.settings_subpage) {
+            // 关着索引时这一页只有开关，没有要问服务的。
+            (SettingsCategory::Index, _) if self.search_service.is_off() => Task::none(),
             (SettingsCategory::Index, _) => Task::batch([
                 self.refresh_search_service_status(),
                 self.refresh_search_path_configuration(),
+                self.refresh_busiest_directories(),
             ]),
             (SettingsCategory::About, Some(SettingsSubpage::Logs)) => {
                 self.refresh_application_logs()
             }
             (SettingsCategory::Appearance, _) => self.read_installed_fonts(),
+            (SettingsCategory::General, _) => crate::commands::installed_terminals_command(),
             _ => Task::none(),
         }
     }
@@ -264,6 +269,7 @@ impl FileBrowser {
         }
         self.shortcut_capture = None;
         self.search_service.cancel_force_restart_confirmation();
+        self.search_service.cancel_turn_off();
         self.troubleshooting_info_copied = false;
         if category != SettingsCategory::General {
             self.invalidate_startup_directory_validation();
@@ -300,13 +306,43 @@ impl FileBrowser {
         )
     }
 
+    /// 现在开窗用的图标。
+    pub(super) fn window_icon(&self) -> Option<window::Icon> {
+        crate::app_icon::window_icon(self.window_icon_appearance)
+    }
+
+    /// 窗口图标跟着界面的深浅走（系统深浅、设置里改的都算）：update 出口比一次，变了才给每个窗口换，
+    /// 预览引擎以后开的窗口也换。
+    pub(super) fn sync_window_icons(&mut self) -> Task<Message> {
+        let appearance = self
+            .application_theme
+            .effective_mode(self.user_config.theme_mode);
+        if self.window_icon_appearance == appearance {
+            return Task::none();
+        }
+        self.window_icon_appearance = appearance;
+        let Some(icon) = crate::app_icon::window_icon(appearance) else {
+            return Task::none();
+        };
+        self.preview_engine.window_identity.icon = Some(icon.clone());
+        let windows = std::iter::once(self.main_window).chain(
+            self.open_auxiliary_windows()
+                .into_iter()
+                .map(|(_, window)| window),
+        );
+        Task::batch(windows.map(|window| window::set_icon(window, icon.clone())))
+    }
+
     pub(super) fn ensure_settings_window(&mut self) -> Task<Message> {
         if let Some(window) = self.settings_window {
             self.focused_window = window;
             return window::gain_focus(window);
         }
 
-        let (window, command) = open_child_window(self.main_window, settings_window_settings());
+        let (window, command) = open_child_window(
+            self.main_window,
+            settings_window_settings(self.window_icon()),
+        );
         self.settings_window = Some(window);
         self.focused_window = window;
         command.discard()
@@ -315,6 +351,7 @@ impl FileBrowser {
     pub(super) fn close_settings_window(&mut self) -> Task<Message> {
         self.shortcut_capture = None;
         self.search_service.cancel_force_restart_confirmation();
+        self.search_service.cancel_turn_off();
         self.invalidate_startup_directory_validation();
         let Some(window) = self.settings_window.take() else {
             return Task::none();
@@ -329,7 +366,10 @@ impl FileBrowser {
             return window::gain_focus(window);
         }
 
-        let (window, command) = open_child_window(self.main_window, properties_window_settings());
+        let (window, command) = open_child_window(
+            self.main_window,
+            properties_window_settings(self.window_icon()),
+        );
         self.properties_window = Some(window);
         self.focused_window = window;
         command.discard()
@@ -366,7 +406,10 @@ impl FileBrowser {
             return window::gain_focus(window);
         }
 
-        let (window, command) = open_child_window(self.main_window, transfer_window_settings());
+        let (window, command) = open_child_window(
+            self.main_window,
+            transfer_window_settings(self.window_icon()),
+        );
         self.transfer_window = Some(window);
         self.focused_window = window;
         command.discard()
@@ -460,7 +503,9 @@ impl FileBrowser {
     pub(super) fn handle_focused_window_escape_pressed(&mut self) -> Task<Message> {
         match self.auxiliary_window(self.focused_window) {
             Some(AuxiliaryWindow::Settings) => {
-                if self.search_service.cancel_force_restart_confirmation() {
+                if self.search_service.cancel_turn_off()
+                    || self.search_service.cancel_force_restart_confirmation()
+                {
                     return Task::none();
                 }
                 if self.settings_subpage.is_some() {
@@ -597,6 +642,10 @@ impl FileBrowser {
 
         if self.admin_open_prompt.is_some() {
             self.admin_open_prompt = None;
+            return Some(Task::none());
+        }
+
+        if self.many_openings.take().is_some() {
             return Some(Task::none());
         }
 
@@ -757,8 +806,19 @@ impl FileBrowser {
     /// 主窗口按此刻的界面缩放排出来的大小（窗口根部 `report_window_layout_size` 记下的）：栏宽、
     /// 网格、分屏、命中都按它算。窗口的 Resized 事件不用来记大小，见那个模块的说明。
     pub(super) fn accept_main_window_layout_size(&mut self, size: iced::Size) -> Task<Message> {
-        self.main_window_width = size.width.max(1.0);
-        self.main_window_height = size.height.max(1.0);
+        let width = size.width.max(1.0);
+        let height = size.height.max(1.0);
+        // 「»」菜单列的是打开那一刻收起的项，窗口一变大小就不对了。
+        if (width, height) != (self.main_window_width, self.main_window_height)
+            && matches!(
+                self.context_menu,
+                Some(ContextMenuState::ToolbarOverflow(_))
+            )
+        {
+            self.context_menu = None;
+        }
+        self.main_window_width = width;
+        self.main_window_height = height;
         Task::batch([
             self.clamp_visible_pane_viewports(),
             self.request_breadcrumb_drop_target_bounds_measurement(),

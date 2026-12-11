@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use desktop_linux::{
-    FileClipboardOperation, FileClipboardSelection, WaylandDndController, WaylandDndDropOrigin,
-    WaylandDndDropPosition, WaylandDndFileDrop, WaylandFileDragIcon, WaylandFileDragSourceEvent,
-    WaylandFileDropTargetEvent, WaylandFileDropTargetSessionId,
+    FileClipboardOperation, FileClipboardSelection, WaylandDndDropOrigin, WaylandDndDropPosition,
+    WaylandDndFileDrop, WaylandFileDragIcon, WaylandFileDragSourceEvent,
+    WaylandFileDropTargetEvent, WaylandFileDropTargetSessionId, WaylandWindowDnd,
 };
 use file_core::{DirectoryEntry, DirectoryScan, EntryMetadata, FileKind};
 use iced::futures::StreamExt;
@@ -182,13 +182,11 @@ fn test_entry(path: &Path) -> DirectoryEntry {
             ..EntryMetadata::default()
         },
         false,
-        false,
-        false,
     )
 }
 
 fn source_session_id(paths: Vec<PathBuf>) -> desktop_linux::WaylandFileDragSessionId {
-    WaylandDndController::new()
+    WaylandWindowDnd::without_worker()
         .start_file_drag(
             paths,
             WaylandFileDragIcon::new(1, 1, vec![0, 0, 0, 0]).expect("test icon"),

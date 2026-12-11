@@ -3,6 +3,7 @@
 [![AUR](https://img.shields.io/aur/version/bennu-bin)](https://aur.archlinux.org/packages/bennu-bin)
 [![License](https://img.shields.io/github/license/nsjsv/Bennu)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-Group-26A5E4?logo=telegram&logoColor=white)](https://t.me/bennu_chat)
+[![Afdian](https://img.shields.io/badge/Afdian-Sponsor-946CE6)](https://afdian.com/a/bennu)
 
 English | [简体中文](README.zh-CN.md)
 
@@ -37,7 +38,7 @@ Developed and tested mainly on Wayland.
 ## Features
 
 - **Multi-column browsing, with a familiar list view too.** Expand directories column by column along the hierarchy, or switch to a list view better suited for scanning and sorting. Tabs and split panes let you work with multiple locations at once. A dock on the right holds info, tasks, quick actions, a folder tree, and a built-in terminal.
-- **You decide the search scope.** Search the current directory recursively, your Home, or all indexed locations, add custom indexed directories in Settings, and filter by tag, type, or size. Indexing runs at the lowest priority in the background. When the background service is unavailable, current-directory search still falls back to a local scan.
+- **You decide the search scope.** Search the current directory recursively, your Home, or all indexed locations, add custom indexed directories in Settings, and filter by tag, type, or size. Indexing runs at the lowest priority in the background. Folders outside the index, or any folder while the background service is unavailable, are searched with a local scan.
 - **Take a peek instead of opening another app.** Preview text, Markdown, CSV tables, directory trees, archives, fonts, PDF, Office documents, images (including AVIF, HEIC, JPEG XL, and camera raw), audio, and video, with adjustable playback speed. Some formats need optional dependencies.
 - **Safe with files you don't trust.** Images and similar files are decoded in a separate, locked-down process; external tools such as ffmpeg, poppler, LibreOffice, 7z, and git only reach the files they work on and can't go online.
 - **Copying and moving you can rely on.** Tasks run side by side, write to a temporary file and rename it at the end, and stop before starting when the target disk is too full. Pause, cancel, or retry failed ones; closing the window lets them finish in the background and notifies you.
@@ -50,61 +51,40 @@ Also included: trash, batch rename, compression and extraction, image, audio and
 
 ## Installation
 
+How to install, update and get release candidates on each distribution, plus optional software and uninstalling, is in the **[installation guide](docs/install.md)**. The common commands:
+
 ### Arch Linux (AUR)
 
-The recommended way is the prebuilt package [bennu-bin](https://aur.archlinux.org/packages/bennu-bin):
-
 ```bash
-paru -S bennu-bin
+paru -S bennu-bin          # release candidates: paru -S bennu-preview-bin
 ```
-
-> Migrating from the old package `file-manager-bin`: just install `bennu-bin`; pacman will offer to remove the old package.
-> On first launch the app automatically moves `~/.local/share/file-manager` and `~/.config/file-manager`
-> into `bennu/` — tabs, preferences, and history are preserved as-is.
 
 ### Debian / Ubuntu
 
-Download the `.deb` from [Releases](https://github.com/nsjsv/Bennu/releases) (Ubuntu 24.04+, Debian 13+):
+Ubuntu 24.04+, Debian 13+. Add the apt repository once; after that `sudo apt upgrade` keeps Bennu up to date:
 
 ```bash
-sudo apt install ./bennu_*_amd64.deb
+sudo wget -O /etc/apt/sources.list.d/bennu.sources https://nsjsv.github.io/Bennu/apt/stable/bennu.sources
+sudo apt update && sudo apt install bennu
 ```
 
-### Fedora / openSUSE
+For release candidates, use `apt/preview/` instead of `apt/stable/` in the first command. If you added the repository before December 7, 2026, run the first command once more.
 
-Download the `.rpm` from [Releases](https://github.com/nsjsv/Bennu/releases):
+### NixOS
+
+The repository is a flake: `github:nsjsv/Bennu/stable` (release candidates: `preview`), built and cached on bennu.cachix.org so nothing compiles locally. See the [installation guide](docs/install.md#nixos) for the system configuration. To try it without installing: `nix run github:nsjsv/Bennu/stable`.
+
+### Fedora
+
+Download the `.rpm` from [Releases](https://github.com/nsjsv/Bennu/releases) (release candidates are the ones marked Pre-release):
 
 ```bash
 sudo dnf install ./bennu-*.rpm
 ```
 
-### NixOS
+For other distributions see the [installation guide](docs/install.md#other-distributions), or [build from source](#building-from-source) below.
 
-The repository is a flake. Add it to your system flake and register the package, its user services and its D-Bus activation:
-
-```nix
-# flake.nix
-inputs.bennu.url = "github:nsjsv/Bennu";
-
-# configuration.nix (with `inputs` passed through `specialArgs`)
-{ pkgs, inputs, ... }:
-let
-  bennu = inputs.bennu.packages.${pkgs.stdenv.hostPlatform.system}.default;
-in
-{
-  environment.systemPackages = [ bennu ];
-  systemd.packages = [ bennu ];       # bennu-search.service, bennu-portal.service
-  services.dbus.packages = [ bennu ];
-  # Optional, to offer Bennu as the file chooser (then select it in portals.conf):
-  # xdg.portal.extraPortals = [ bennu ];
-}
-```
-
-The package is built from source, which takes a while the first time. To try Bennu without installing it: `nix run github:nsjsv/Bennu`.
-
-For other distributions, check [Releases](https://github.com/nsjsv/Bennu/releases) first. If the prebuilt packages don't work for you, build from source below.
-
-The prebuilt packages above never enable the background service automatically, and the optional software needed for PDF/Office, audio, video, and archive previews (poppler, ffmpeg, 7zip, gvfs, etc.) is declared as weak dependencies — install it as needed.
+The prebuilt packages never enable the background services and do not pull in the software needed to preview PDF, Office, audio, video and archives; install it as needed (see [Optional software](docs/install.md#optional-software)).
 
 ### Enabling indexed search
 
@@ -154,8 +134,8 @@ bennu --version
 
 More tutorials live in `docs/`:
 
+- [Installation](docs/install.md): releases and release candidates on each distribution, updating, switching channels, optional software and uninstalling
 - [Matugen color scheme](docs/matugen.md): generate a palette from your wallpaper, hot-reloaded across all windows
-- [Niri floating windows](docs/niri.md): open the file chooser as a floating window (the app's own windows already float)
 - [Custom actions](docs/actions.md) (in Chinese): chain conversion, compression, copying, moving and commands into your own context menu entries with shortcuts
 - [Super box](docs/super-box.md) (in Chinese): Alt+Space finds features, actions and settings, goes to paths and makes new files from the keyboard
 - [File chooser](docs/filechooser-portal.md) (in Chinese): make the open / save dialogs of browsers, Flatpak apps and others use Bennu's window
@@ -166,7 +146,7 @@ Arch Linux is used as the example below. First install the Rust toolchain, build
 
 ```bash
 sudo pacman -S --needed base-devel git rust cargo pkgconf \
-  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland wl-clipboard xdg-utils
+  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland xdg-utils
 ```
 
 Clone the repository, build, and run:
@@ -238,6 +218,10 @@ If the code in your PR is primarily AI-generated, or heavily modified with AI as
 ```
 
 When AI was used only for minor wording, research, or troubleshooting help, no tag is needed.
+
+## Support
+
+Bennu is free and open source. If it helps you, you can support it on [Afdian](https://afdian.com/a/bennu).
 
 ## License
 

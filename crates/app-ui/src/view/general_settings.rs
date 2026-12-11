@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use desktop_linux::{TerminalEmulator, TERMINAL_EMULATOR_OPTIONS};
+use desktop_linux::{InstalledTerminal, TerminalChoice};
 use iced::Element;
 
 use crate::app::FileBrowser;
@@ -15,16 +15,22 @@ use super::settings_group::{
     dropdown_row, path_entry_row, settings_card, settings_group, EntryRow, RowNote, SettingsRow,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TerminalEmulatorPickOption(TerminalEmulator);
+/// 下拉框只按选的是哪个终端比较，名字只用来显示。
+#[derive(Debug, Clone)]
+struct TerminalEmulatorPickOption {
+    choice: TerminalChoice,
+    label: String,
+}
+
+impl PartialEq for TerminalEmulatorPickOption {
+    fn eq(&self, other: &Self) -> bool {
+        self.choice == other.choice
+    }
+}
 
 impl fmt::Display for TerminalEmulatorPickOption {
-    /// 终端名是产品名，不翻译；只有"自动"是界面文案。
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            TerminalEmulator::Automatic => formatter.write_str(&tr!("Auto")),
-            emulator => formatter.write_str(emulator.label()),
-        }
+        formatter.write_str(&self.label)
     }
 }
 
@@ -85,7 +91,7 @@ pub(super) fn general_settings_sections(browser: &FileBrowser) -> Vec<Element<'_
             tr!("Terminal"),
             None,
             vec![
-                terminal_emulator_row(browser.terminal_emulator),
+                terminal_emulator_row(&browser.terminal_emulator, &browser.installed_terminals),
                 terminal_shell_row(browser.user_config().terminal_shell.clone()),
             ],
         ),
@@ -178,20 +184,52 @@ fn launch_window_row(browser: &FileBrowser) -> SettingsRow<'static> {
     )
 }
 
-fn terminal_emulator_row(selected: TerminalEmulator) -> SettingsRow<'static> {
-    let options = TERMINAL_EMULATOR_OPTIONS
+/// 终端名用它自己的 `.desktop` 里写的；只有「自动」是界面文案。
+fn terminal_emulator_row(
+    selected: &TerminalChoice,
+    installed: &[InstalledTerminal],
+) -> SettingsRow<'static> {
+    let mut options = vec![TerminalEmulatorPickOption {
+        choice: TerminalChoice::Automatic,
+        label: tr!("Auto"),
+    }];
+    options.extend(installed.iter().map(|terminal| TerminalEmulatorPickOption {
+        choice: TerminalChoice::DesktopEntry(terminal.desktop_id.clone()),
+        label: terminal.name.clone(),
+    }));
+    // 存的终端改了 desktop ID（反向域名 ↔ 短名）时选中装着的同一个程序，和起终端时认的是同一个。
+    // 卸载了、或列表还没读完，也要能显示选中态。
+    let installed_id = match selected {
+        TerminalChoice::Automatic => None,
+        TerminalChoice::DesktopEntry(desktop_id) => desktop_linux::resolve_terminal_id(
+            desktop_id,
+            installed
+                .iter()
+                .map(|terminal| terminal.desktop_id.as_str()),
+        ),
+    };
+    let selected = options
         .iter()
-        .copied()
-        .map(TerminalEmulatorPickOption)
-        .collect::<Vec<_>>();
+        .find(|option| match (&option.choice, installed_id) {
+            (TerminalChoice::DesktopEntry(desktop_id), Some(installed_id)) => {
+                desktop_id == installed_id
+            }
+            (choice, _) => choice == selected,
+        })
+        .cloned()
+        .unwrap_or_else(|| TerminalEmulatorPickOption {
+            choice: selected.clone(),
+            label: selected.config_value().to_owned(),
+        });
+    if !options.contains(&selected) {
+        options.push(selected.clone());
+    }
     dropdown_row(
         tr!("Terminal"),
         None,
-        dropdown(
-            options,
-            Some(TerminalEmulatorPickOption(selected)),
-            |selected| Message::TerminalEmulatorSelected(selected.0),
-        ),
+        dropdown(options, Some(selected), |selected| {
+            Message::TerminalEmulatorSelected(selected.choice)
+        }),
     )
 }
 

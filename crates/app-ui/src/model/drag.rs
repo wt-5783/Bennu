@@ -156,8 +156,8 @@ pub(crate) struct FileDragHitTestBounds {
     pub(crate) sidebar_directories: Vec<SidebarFileDragTargetBounds>,
     /// 侧栏收藏区整块（「收藏夹」标题和收藏行）。
     pub(crate) sidebar_favorites: Option<Rectangle>,
-    /// 侧栏 LocalSend 的几行（入口、下面的收藏设备）：落点 + 那一行。
-    pub(crate) local_send: Vec<(super::FileDropTarget, Rectangle)>,
+    /// 整块就是一个落点的地方（LocalSend 入口和收藏设备、工具栏按钮）：落点 + 那一块。
+    pub(crate) fixed_targets: Vec<(super::FileDropTarget, Rectangle)>,
     /// 文件夹树面板的行：文件夹 + 那一行。
     pub(crate) folder_tree_directories: Vec<(PathBuf, Rectangle)>,
     /// 终端网格：会话号 + 网格。
@@ -223,7 +223,7 @@ pub(crate) struct FileDropHitTestBounds {
     pub(crate) blocked_directories: Vec<FileDragBlockedDirectoryBounds>,
     pub(crate) sidebar_directories: Vec<SidebarFileDragTargetBounds>,
     pub(crate) sidebar_favorites: Option<Rectangle>,
-    pub(crate) local_send: Vec<(super::FileDropTarget, Rectangle)>,
+    pub(crate) fixed_targets: Vec<(super::FileDropTarget, Rectangle)>,
     pub(crate) folder_tree_directories: Vec<(PathBuf, Rectangle)>,
     pub(crate) terminals: Vec<(crate::terminal_panel::session::SessionId, Rectangle)>,
 }
@@ -281,8 +281,29 @@ pub(crate) enum FileDragPhase {
     Dragging,
 }
 
+/// 上一次没按 Ctrl/Shift 的左键按下：同一处、阈值内再按一下就是双击。
 #[derive(Debug, Clone)]
-pub(crate) struct LastActivationClick {
-    pub(crate) path: PathBuf,
+pub(crate) struct LastPointerPress {
+    pub(crate) spot: PressSpot,
     pub(crate) at: Instant,
+}
+
+/// 按在哪：条目按路径认；空白处没有东西可比，按位置认。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PressSpot {
+    Entry(PathBuf),
+    Blank(Point),
+}
+
+/// 按下的是哪一块空白；几块空白单击的意思不一样（多栏的栏空白、补位栏各有各的单击）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlankArea {
+    /// 列表、图标视图的空白，多栏里栏外的空白。
+    Pane,
+    /// 多栏里一个目录栏的空白。
+    Column(PathBuf),
+    /// 多栏右边补位、没有目录的空栏。
+    ColumnPlaceholder,
+    /// 图标视图里展开的子文件夹面板的空白。
+    IconGridPanel(PathBuf),
 }

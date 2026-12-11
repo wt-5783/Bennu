@@ -120,7 +120,7 @@ impl FileBrowser {
                 self.reveal_in_columns(folder, selection)
             }
             (true, FoundInColumns::OpenFile, Some(file)) => {
-                crate::commands::open_file_command(file, self.terminal_emulator)
+                crate::commands::open_file_command(file, self.terminal_emulator.clone())
             }
             (_, _, selection) => {
                 let navigation = self.navigate_to(folder, NavigationMode::RecordHistory);
@@ -165,6 +165,7 @@ pub(super) fn found_or_why(
             "The search service is not running; start it on the Search settings page"
         )),
         IndexedSearchOutcome::SnapshotExpired => Err(tr!("The index changed; type again")),
+        IndexedSearchOutcome::ScopeNotIndexed => Err(tr!("This folder is not indexed")),
         IndexedSearchOutcome::InvalidQuery(reason) | IndexedSearchOutcome::Fatal(reason) => {
             Err(reason)
         }

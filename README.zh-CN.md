@@ -3,6 +3,7 @@
 [![AUR](https://img.shields.io/aur/version/bennu-bin)](https://aur.archlinux.org/packages/bennu-bin)
 [![License](https://img.shields.io/github/license/nsjsv/Bennu)](LICENSE)
 [![Telegram](https://img.shields.io/badge/Telegram-群聊-26A5E4?logo=telegram&logoColor=white)](https://t.me/bennu_chat)
+[![爱发电](https://img.shields.io/badge/爱发电-支持作者-946CE6)](https://afdian.com/a/bennu)
 
 [English](README.md) | 简体中文
 
@@ -37,7 +38,7 @@
 ## 功能亮点
 
 - **多栏浏览，也保留熟悉的列表视图。** 沿目录层级逐栏展开，或切换到更适合扫描和排序的列表视图。标签页与分屏面板可以同时处理多个位置。右侧停靠栏放着信息、任务、快捷操作、文件夹树和内置终端。
-- **搜索范围由你决定。** 可以递归搜索当前目录、Home 或所有已索引位置，也可以在设置中加入自定义索引目录，还能按标签、类型、大小筛选。索引在后台以最低优先级运行。后台服务不可用时，当前目录搜索仍会回退到本地扫描。
+- **搜索范围由你决定。** 可以递归搜索当前目录、Home 或所有已索引位置，也可以在设置中加入自定义索引目录，还能按标签、类型、大小筛选。索引在后台以最低优先级运行。不在索引里的文件夹，以及后台服务不可用时的任何文件夹，都会当场扫描。
 - **先看一眼，不必每次都打开应用。** 可预览文本、Markdown、CSV 表格、目录树、压缩包、字体、PDF、Office 文档、图片（含 AVIF、HEIC、JPEG XL、相机 RAW）、音频和视频，音视频可以调倍速。部分格式需要安装可选依赖。
 - **打开陌生文件也放心。** 图片等文件在一个锁死的独立进程里解码；ffmpeg、poppler、LibreOffice、7z、git 这些外部工具只能碰到要处理的文件，也不能联网。
 - **复制移动靠得住。** 多个任务同时跑，先写临时文件再改名，目标盘空间不够时开始前就停下。任务可以暂停、取消、失败后重试；关掉窗口也会在后台做完再通知你。
@@ -50,61 +51,40 @@
 
 ## 安装
 
+各发行版怎么装、怎么更新、怎么用测试版，装好以后的可选软件和卸载，见 **[安装文档](docs/install.zh-CN.md)**。下面是最常用的命令。
+
 ### Arch Linux（AUR）
 
-推荐直接安装预编译包 [bennu-bin](https://aur.archlinux.org/packages/bennu-bin)：
-
 ```bash
-paru -S bennu-bin
+paru -S bennu-bin          # 测试版：paru -S bennu-preview-bin
 ```
-
-> 从旧包 `file-manager-bin` 迁移：直接安装 `bennu-bin`，pacman 会提示移除旧包；
-> 首次启动会自动把 `~/.local/share/file-manager` 与 `~/.config/file-manager`
-> 搬移到 `bennu/`，标签页、偏好与操作记录原样保留。
 
 ### Debian / Ubuntu
 
-从 [Releases](https://github.com/nsjsv/Bennu/releases) 下载 `.deb` 安装（兼容 Ubuntu 24.04+、Debian 13+）：
+Ubuntu 24.04+、Debian 13+。加一次 apt 源，以后 `sudo apt upgrade` 就会更新：
 
 ```bash
-sudo apt install ./bennu_*_amd64.deb
+sudo wget -O /etc/apt/sources.list.d/bennu.sources https://nsjsv.github.io/Bennu/apt/stable/bennu.sources
+sudo apt update && sudo apt install bennu
 ```
 
-### Fedora / openSUSE
+测试版把第一条命令里的 `apt/stable/` 换成 `apt/preview/`。2026-12-07 之前加过源的，重新运行一次第一条命令。
 
-从 [Releases](https://github.com/nsjsv/Bennu/releases) 下载 `.rpm` 安装：
+### NixOS
+
+仓库本身是一个 flake：`github:nsjsv/Bennu/stable`（测试版是 `preview`），编好的成品放在 bennu.cachix.org，不用在本机编译。系统配置的写法见 [安装文档](docs/install.zh-CN.md#nixos)。不安装先试试：`nix run github:nsjsv/Bennu/stable`。
+
+### Fedora
+
+从 [Releases](https://github.com/nsjsv/Bennu/releases) 下载 `.rpm`（测试版在标着 Pre-release 的版本里）：
 
 ```bash
 sudo dnf install ./bennu-*.rpm
 ```
 
-### NixOS
+其他发行版见 [安装文档](docs/install.zh-CN.md#其他发行版)，或按下文[从源码构建](#从源码构建)。
 
-仓库本身是一个 flake。把它加进系统的 flake，再注册软件包、它的用户服务和 D-Bus 唤起：
-
-```nix
-# flake.nix
-inputs.bennu.url = "github:nsjsv/Bennu";
-
-# configuration.nix（`inputs` 经 `specialArgs` 传进来）
-{ pkgs, inputs, ... }:
-let
-  bennu = inputs.bennu.packages.${pkgs.stdenv.hostPlatform.system}.default;
-in
-{
-  environment.systemPackages = [ bennu ];
-  systemd.packages = [ bennu ];       # bennu-search.service、bennu-portal.service
-  services.dbus.packages = [ bennu ];
-  # 可选：把 Bennu 作为文件选择窗口（再在 portals.conf 里选它）：
-  # xdg.portal.extraPortals = [ bennu ];
-}
-```
-
-软件包从源码编译，第一次装要等一会儿。不安装先试试：`nix run github:nsjsv/Bennu`。
-
-其他发行版可以先查看 [Releases](https://github.com/nsjsv/Bennu/releases)。如果预编译包无法运行，请按下文从源码构建。
-
-以上预编译包均不自动启用后台服务，PDF/Office、音频、视频、压缩包等预览依赖的可选软件（poppler、ffmpeg、7zip、gvfs 等）以弱依赖声明，需要时自行安装。
+预编译包不会自动启用后台服务，也不会自动安装预览 PDF、Office、音视频、压缩包要用的软件，需要时自行安装（见[可选软件](docs/install.zh-CN.md#可选软件)）。
 
 ### 启用索引搜索
 
@@ -154,8 +134,8 @@ bennu --version
 
 更多使用教程在 `docs/` 目录：
 
+- [安装](docs/install.zh-CN.md)：各发行版的正式版、测试版，更新、换渠道、可选软件和卸载
 - [Matugen 配色](docs/matugen.md)：从壁纸生成配色，所有窗口热更新
-- [Niri 悬浮窗口](docs/niri.md)：让文件选择器悬浮打开（应用自己的窗口已自动悬浮）
 - [自定义动作](docs/actions.md)：把转换、压缩、复制、移动、执行命令串成自己的右键菜单项，还能绑快捷键
 - [超级输入框](docs/super-box.md)：Alt+Space 打开，键盘找功能、动作、设置，跳转路径、新建文件
 - [文件选择框](docs/filechooser-portal.md)：让浏览器、Flatpak 应用等弹出的“打开 / 另存为”用 Bennu 的窗口
@@ -166,7 +146,7 @@ bennu --version
 
 ```bash
 sudo pacman -S --needed base-devel git rust cargo pkgconf \
-  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland wl-clipboard xdg-utils
+  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland xdg-utils
 ```
 
 克隆仓库，构建并运行：
@@ -238,6 +218,10 @@ Windows、macOS 和 X11 不保证可用。
 ```
 
 只用 AI 做少量解释、资料查询或辅助排查时，不需要添加该标识。
+
+## 支持项目
+
+Bennu 免费开源。如果它帮到了你，可以在[爱发电](https://afdian.com/a/bennu)支持一下。
 
 ## 许可证
 

@@ -33,6 +33,7 @@ jobs:
     name: Build tarball
     outputs:
       semver: ${{ steps.metadata.outputs.semver }}
+      prerelease: ${{ steps.metadata.outputs.prerelease }}
       sha256_x86_64: ${{ steps.package.outputs.sha256_x86_64 }}
     runs-on: ubuntu-latest
     container:
@@ -64,12 +65,18 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME}"
 
-          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Release version must look like vX.Y.Z"
+          if [[ ! "${version}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+            echo "::error::Release version must look like vX.Y.Z or vX.Y.Z-rc.N"
             exit 1
           fi
 
           semver="${version#v}"
+          # vX.Y.Z-rc.N 是测试版：GitHub 上标成预发布，AUR 只更新 bennu-preview-bin。
+          if [[ "${semver}" == *-rc.* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
           # 与 deb/rpm 一致只写版本号，不带 tag 的 v 前缀。
           package_dir="${APP_NAME}-${semver}-${ARCH}"
           asset_name="${package_dir}.tar.xz"
@@ -77,6 +84,7 @@ jobs:
           {
             echo "version=${version}"
             echo "semver=${semver}"
+            echo "prerelease=${prerelease}"
             echo "package_dir=${package_dir}"
             echo "asset_name=${asset_name}"
           } >> "${GITHUB_OUTPUT}"
@@ -137,6 +145,7 @@ jobs:
   aur-release:
     name: Publish to AUR
     needs: tarball-release
+    # 测试版、正式版都推：bennu-preview-bin 跟测试版（出了正式版也跟上），bennu-bin 只跟正式版。
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     container:
@@ -148,21 +157,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Publish AUR package
+      - name: Publish AUR packages
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
           AUR_COMMIT_NAME: ${{ secrets.AUR_COMMIT_NAME }}
           AUR_COMMIT_EMAIL: ${{ secrets.AUR_COMMIT_EMAIL }}
-          PKGVER: ${{ needs.tarball-release.outputs.semver }}
+          SEMVER: ${{ needs.tarball-release.outputs.semver }}
+          PRERELEASE: ${{ needs.tarball-release.outputs.prerelease }}
           SHA256_X86_64: ${{ needs.tarball-release.outputs.sha256_x86_64 }}
         run: |
           if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
-            echo "::error::AUR_SSH_PRIVATE_KEY secret is required to publish bennu-bin"
+            echo "::error::AUR_SSH_PRIVATE_KEY secret is required to publish the AUR packages"
             exit 1
           fi
           if [[ -z "${AUR_KNOWN_HOSTS}" ]]; then
-            echo "::error::AUR_KNOWN_HOSTS secret is required to publish bennu-bin"
+            echo "::error::AUR_KNOWN_HOSTS secret is required to publish the AUR packages"
             exit 1
           fi
           if [[ -z "${SHA256_X86_64}" ]]; then
@@ -176,43 +186,11 @@ jobs:
           chmod 600 "${ssh_key}"
           printf '%s\n' "${AUR_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
           chmod 644 "${HOME}/.ssh/known_hosts"
-
           export GIT_SSH_COMMAND="ssh -i ${ssh_key} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=${HOME}/.ssh/known_hosts"
 
-          aur_workdir="$(mktemp -d)"
-          chmod 755 "${aur_workdir}"
-          aur_repo="${aur_workdir}/bennu-bin"
-          git clone "ssh://aur@aur.archlinux.org/bennu-bin.git" "${aur_repo}"
-
-          sed \
-            -e "s|@PKGVER@|${PKGVER}|g" \
-            -e "s|@SHA256_X86_64@|${SHA256_X86_64}|g" \
-            packaging/aur/bennu-bin/PKGBUILD.in > "${aur_repo}/PKGBUILD"
-
-          if grep -Eq '@PKGVER@|@SHA256_X86_64@' "${aur_repo}/PKGBUILD"; then
-            echo "::error::AUR PKGBUILD still contains template placeholders"
-            exit 1
-          fi
-
-          if ! id -u aurbuild >/dev/null 2>&1; then
-            useradd -m aurbuild
-          fi
-          srcinfo_dir="$(mktemp -d)"
-          chown aurbuild "${srcinfo_dir}"
-          install -Dm644 -o aurbuild "${aur_repo}/PKGBUILD" "${srcinfo_dir}/PKGBUILD"
-
-          srcinfo="$(runuser -u aurbuild -- bash -c 'cd "$1" && makepkg --printsrcinfo' bash "${srcinfo_dir}")"
-          printf '%s\n' "${srcinfo}" > "${aur_repo}/.SRCINFO"
-
-          git -C "${aur_repo}" config user.name "${AUR_COMMIT_NAME:-github-actions[bot]}"
-          git -C "${aur_repo}" config user.email "${AUR_COMMIT_EMAIL:-github-actions[bot]@users.noreply.github.com}"
-          git -C "${aur_repo}" add PKGBUILD .SRCINFO
-
-          if git -C "${aur_repo}" diff --cached --quiet; then
-            echo "AUR package is already up to date."
-          else
-            git -C "${aur_repo}" commit -m "Update to ${PKGVER}"
-            git -C "${aur_repo}" push
+          packaging/aur/publish-aur.sh bennu-preview-bin "${SEMVER}" "${SHA256_X86_64}"
+          if [[ "${PRERELEASE}" == "false" ]]; then
+            packaging/aur/publish-aur.sh bennu-bin "${SEMVER}" "${SHA256_X86_64}"
           fi
 
   deb-release:
@@ -271,6 +249,9 @@ jobs:
       - rpm-release
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
       - name: Download release assets
         uses: actions/download-artifact@v8
         with:
@@ -278,10 +259,43 @@ jobs:
           pattern: "*-release-assets"
           merge-multiple: true
 
+      # apt 源放在 GitHub Pages（nsjsv.github.io/Bennu/apt/{stable,preview}/），不放进 Release：
+      # 发布页只留三个包和 SHA256SUMS。建 Release 之前先签好、验过，签名密钥和用户手里的公钥
+      # 对不上时这一版就不发。stable 是最新正式版，preview 是最新的测试版或正式版。
+      - name: Build apt repositories
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.tarball-release.outputs.prerelease }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils
+          shopt -s nullglob
+          this_deb=(dist/bennu_*_amd64.deb)
+          stable_deb=("${this_deb[@]}")
+          if [[ "${PRERELEASE}" == true ]]; then
+            # 测试版不动 stable：用最新正式版的 deb 重建它（不带版本号的 download 取的就是它）。
+            gh release download --pattern 'bennu_*_amd64.deb' --dir stable-deb
+            stable_deb=(stable-deb/bennu_*_amd64.deb)
+          fi
+          if ((${#this_deb[@]} != 1 || ${#stable_deb[@]} != 1)); then
+            echo "::error::Expected one .deb for each apt suite"
+            exit 1
+          fi
+          packaging/deb/build-apt-repo.sh stable "${stable_deb[0]}" site
+          packaging/deb/build-apt-repo.sh preview "${this_deb[0]}" site
+
+      - name: Upload apt site
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
       - name: Publish GitHub release
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ needs.tarball-release.outputs.prerelease }}
         run: |
           shopt -s nullglob
           cd dist
@@ -305,9 +319,32 @@ jobs:
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" "${assets[@]}" --clobber
           else
+            # 测试版标成预发布：不算「最新版本」，下载页和更新提示都还指向上一个正式版。
+            prerelease_flag=()
+            if [[ "${PRERELEASE}" == true ]]; then
+              prerelease_flag=(--prerelease)
+            fi
             gh release create \
               "${GITHUB_REF_NAME}" \
               "${assets[@]}" \
               --verify-tag \
-              --title "${GITHUB_REF_NAME}"
+              --title "${GITHUB_REF_NAME}" \
+              "${prerelease_flag[@]}"
           fi
+
+  # Release 发出来以后才换 apt 源：用户 apt update 看到新版时 GitHub 上已经有这一版。部署失败时
+  # 源停在上一版（它自己带着 deb，照样能装），重跑这个 Job 就好。
+  deploy-apt-site:
+    name: Deploy apt repositories
+    needs: publish-release
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

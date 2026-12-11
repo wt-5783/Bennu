@@ -62,6 +62,36 @@ fn tag_names_are_trimmed_and_reject_separators_and_control_characters() {
 }
 
 #[test]
+fn every_level_is_trimmed_and_blank_levels_are_dropped() {
+    assert_eq!(tag(" 工作 / 发票 ").as_str(), "工作/发票");
+    assert_eq!(tag("/工作//发票/").as_str(), "工作/发票");
+    assert_eq!(TagName::parse(" / / "), Err(TagNameError::Empty));
+}
+
+#[test]
+fn a_name_is_in_its_own_branch_and_every_branch_above_it() {
+    assert_eq!(
+        tag_levels("工作/发票/2026").collect::<Vec<_>>(),
+        [
+            ("工作", "工作"),
+            ("工作/发票", "发票"),
+            ("工作/发票/2026", "2026")
+        ]
+    );
+    assert_eq!(tag_levels("工作").collect::<Vec<_>>(), [("工作", "工作")]);
+    assert!(tag_in_scope("工作", "工作"));
+    assert!(tag_in_scope("工作/发票", "工作"));
+    assert!(!tag_in_scope("工作室", "工作"));
+    assert!(!tag_in_scope("工作", "工作/发票"));
+}
+
+#[test]
+fn colors_follow_names_written_with_spaces_around_levels() {
+    let (_directory, path) = file_with(b"a / b", Some("a / b\tred"));
+    assert_eq!(read_tags(&path).unwrap(), [colored("a/b", TagColor::Red)]);
+}
+
+#[test]
 fn values_written_by_other_programs_are_split_trimmed_and_deduplicated() {
     let value = TagsValue::parse(b" Work, home,,work ,");
     let read = value.tags.iter().map(TagName::as_str).collect::<Vec<_>>();
@@ -254,7 +284,10 @@ fn failures_are_reported_per_file_with_their_reason() {
         &[TagEdit::Add(gray("a"))],
     );
 
-    assert_eq!(report.failed, vec![(missing, AttributeAccessError::Missing)]);
+    assert_eq!(
+        report.failed,
+        vec![(missing, AttributeAccessError::Missing)]
+    );
     assert_eq!(report.changed.len(), 1);
 }
 
@@ -263,14 +296,13 @@ mod entries {
 
     use super::*;
     use crate::directory_metadata::DiscoveredDirectoryEntry;
-    use crate::entry::{read_entry_attributes, FileKind};
+    use crate::entry::{read_entry_attributes, DirectoryEntry, FileKind};
 
     fn discovered(path: &Path) -> DiscoveredDirectoryEntry {
         DiscoveredDirectoryEntry::new(
             path.to_path_buf(),
             OsString::from(path.file_name().unwrap()),
             FileKind::File,
-            false,
             false,
         )
     }
@@ -280,7 +312,6 @@ mod entries {
             path.to_path_buf(),
             OsString::from(path.file_name().unwrap()),
             FileKind::Directory,
-            false,
             false,
         )
     }
@@ -294,7 +325,12 @@ mod entries {
         let file_path = directory.path().join("a.txt");
         fs::write(&file_path, b"x").unwrap();
         for path in [&folder_path, &file_path] {
-            xattr::set(path, crate::folder_style::FOLDER_STYLE_ATTRIBUTE, b"color\0blue\0").unwrap();
+            xattr::set(
+                path,
+                crate::folder_style::FOLDER_STYLE_ATTRIBUTE,
+                b"color\0blue\0",
+            )
+            .unwrap();
         }
         let folder = discovered_folder(&folder_path).display_entry();
         let file = discovered(&file_path).display_entry();
@@ -329,7 +365,112 @@ mod entries {
         let cover = folders[0].folder_cover().expect("picture was there");
         assert_eq!((cover.path.as_path(), cover.len), (picture.as_path(), 9));
         assert_eq!(folders[1].folder_cover(), None);
-        assert_eq!(folders[1].folder_style().unwrap().cover.as_deref(), Some(picture.as_path()));
+        assert_eq!(
+            folders[1].folder_style().unwrap().cover.as_deref(),
+            Some(picture.as_path())
+        );
+    }
+
+    fn folder_with_directory_file(
+        parent: &Path,
+        name: &str,
+        directory_file: &str,
+    ) -> DirectoryEntry {
+        let path = parent.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join(".directory"), directory_file).unwrap();
+        fs::write(path.join("pic.png"), b"png bytes").unwrap();
+        discovered_folder(&path).display_entry()
+    }
+
+    /// `.directory` 里写的图片当封面：绝对路径、`./` 开头的相对路径；图标主题名、`../`、别的组里的
+    /// `Icon=`、图不在的都不算。只有这样的封面也算读到了东西（要重画、排缩略图）。
+    #[test]
+    fn a_directory_file_picture_is_the_cover_of_a_folder_without_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere.png");
+        fs::write(&elsewhere, b"png").unwrap();
+        let absolute = folder_with_directory_file(
+            directory.path(),
+            "absolute",
+            &format!("[Desktop Entry]\nIcon = {}\n", elsewhere.display()),
+        );
+        let relative = folder_with_directory_file(
+            directory.path(),
+            "relative",
+            "[Dolphin]\nViewMode=1\r\n\r\n[Desktop Entry]\r\nType=Directory\r\nIcon=./pic.png\r\n",
+        );
+        let not_pictures = [
+            ("themed", "[Desktop Entry]\nIcon=folder-music\n"),
+            ("parent", "[Desktop Entry]\nIcon=../absolute/pic.png\n"),
+            (
+                "other_group",
+                "[Settings]\nIcon=./pic.png\n[Desktop Entry]\nType=Directory\n",
+            ),
+            ("missing", "[Desktop Entry]\nIcon=./gone.png\n"),
+        ]
+        .map(|(name, text)| folder_with_directory_file(directory.path(), name, text));
+
+        assert!(read_entry_attributes(&[absolute.clone(), relative.clone()]));
+        assert!(!read_entry_attributes(&not_pictures));
+
+        assert_eq!(absolute.folder_cover().unwrap().path, elsewhere);
+        assert_eq!(
+            relative.folder_cover().unwrap().path,
+            relative.path().join("pic.png")
+        );
+        assert!(relative.folder_style().unwrap().is_default());
+        for folder in &not_pictures {
+            assert_eq!(folder.folder_cover(), None, "{}", folder.path().display());
+        }
+    }
+
+    /// 别人文件夹里的 `.directory` 是个管道：不能等它有人写，当没有。
+    #[test]
+    fn a_directory_file_that_is_a_pipe_is_not_waited_on() {
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join(".directory");
+        let fifo = std::ffi::CString::new(fifo.into_os_string().into_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let folder = discovered_folder(directory.path()).display_entry();
+
+        assert!(!read_entry_attributes(std::slice::from_ref(&folder)));
+        assert_eq!(folder.folder_cover(), None);
+    }
+
+    /// 这里设的封面盖过 `.directory` 的；它的图没了才轮到 `.directory` 的。
+    #[test]
+    fn our_cover_wins_over_the_directory_file_while_its_picture_is_there() {
+        let directory = tempfile::tempdir().unwrap();
+        let ours = directory.path().join("ours.png");
+        fs::write(&ours, b"png").unwrap();
+        let mut value = b"cover\0".to_vec();
+        value.extend_from_slice(ours.as_os_str().as_encoded_bytes());
+        value.push(0);
+        let folders = ["kept", "lost"].map(|name| {
+            let folder = folder_with_directory_file(
+                directory.path(),
+                name,
+                "[Desktop Entry]\nIcon=./pic.png\n",
+            );
+            xattr::set(
+                folder.path(),
+                crate::folder_style::FOLDER_STYLE_ATTRIBUTE,
+                &value,
+            )
+            .unwrap();
+            folder
+        });
+
+        read_entry_attributes(&folders[..1]);
+        fs::remove_file(&ours).unwrap();
+        read_entry_attributes(&folders[1..]);
+
+        assert_eq!(folders[0].folder_cover().unwrap().path, ours);
+        assert_eq!(
+            folders[1].folder_cover().unwrap().path,
+            folders[1].path().join("pic.png")
+        );
     }
 
     /// 换上已知标签时，还没读过的文件夹不能被当成「没有样式」：整个留着，显示时再读。
@@ -338,7 +479,12 @@ mod entries {
         let directory = tempfile::tempdir().unwrap();
         let folder_path = directory.path().join("work");
         fs::create_dir(&folder_path).unwrap();
-        xattr::set(&folder_path, crate::folder_style::FOLDER_STYLE_ATTRIBUTE, b"emblem\0code\0").unwrap();
+        xattr::set(
+            &folder_path,
+            crate::folder_style::FOLDER_STYLE_ATTRIBUTE,
+            b"emblem\0code\0",
+        )
+        .unwrap();
         let unread = discovered_folder(&folder_path).display_entry();
 
         let retagged = unread.with_tags(vec![gray("new")]);
@@ -360,7 +506,10 @@ mod entries {
     /// 10 万条的目录里每条都有这个格子：别让它把记录撑大一截。
     #[test]
     fn the_attributes_cell_costs_sixteen_bytes_per_entry() {
-        assert_eq!(std::mem::size_of::<crate::entry_record::AttributesCell>(), 16);
+        assert_eq!(
+            std::mem::size_of::<crate::entry_record::AttributesCell>(),
+            16
+        );
     }
 
     #[test]

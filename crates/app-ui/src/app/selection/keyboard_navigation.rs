@@ -67,7 +67,7 @@ impl FileBrowser {
         }
         // 以管理员身份看着时，子文件夹也以管理员身份进；文件拷副本给别的程序。
         if self.tab().location.administrator_directory().is_some() {
-            return match self.entry_kind(&path) {
+            return match self.followed_entry_kind(&path) {
                 Some(FileKind::Directory) => {
                     self.open_as_administrator(path, NavigationMode::RecordHistory)
                 }
@@ -88,7 +88,7 @@ impl FileBrowser {
             return Task::none();
         }
 
-        match self.entry_kind(&path) {
+        match self.followed_entry_kind(&path) {
             // 压缩包视作目录：真实目录中的归档条目 kind 是 File，但
             // 双击/Enter 的动作是进入浏览；解压入口统一收在右键菜单。外壳（安装包、
             // 电子书……）照常交给默认程序，右键才进去看。
@@ -98,8 +98,10 @@ impl FileBrowser {
             }
             // 打开的正是在预览的视频：预览先停下，播放器从停下的地方接着放（太靠头尾的从头放）。
             Some(_) | None => match self.preview_engine.hand_video_to_player(&path) {
-                Some(position) => open_video_from_command(path, position, self.terminal_emulator),
-                None => open_file_command(path, self.terminal_emulator),
+                Some(position) => {
+                    open_video_from_command(path, position, self.terminal_emulator.clone())
+                }
+                None => open_file_command(path, self.terminal_emulator.clone()),
             },
         }
     }
@@ -109,7 +111,7 @@ impl FileBrowser {
         if self.tab().location == BrowserLocation::Trash {
             return Task::none();
         }
-        open_terminal_command(directory, self.terminal_emulator)
+        open_terminal_command(directory, self.terminal_emulator.clone())
     }
 
     pub(crate) fn open_column_for_directory(&mut self, path: PathBuf) -> Task<Message> {
@@ -244,7 +246,7 @@ impl FileBrowser {
         path: PathBuf,
         pinned: bool,
     ) -> Task<Message> {
-        let kind = self.entry_kind(&path).unwrap_or(FileKind::Other);
+        let kind = self.followed_entry_kind(&path).unwrap_or(FileKind::Other);
         self.preview_engine.preview_shown_path = Some(path.clone());
         self.preview_engine.preview_window_pinned = pinned;
         self.open_preview_for_resolved_path(path, kind)
@@ -437,8 +439,6 @@ mod tests {
             archive.clone(),
             FileKind::File,
             EntryMetadata::default(),
-            false,
-            false,
             false,
         )]
         .into();

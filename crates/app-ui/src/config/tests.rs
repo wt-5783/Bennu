@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use bennu_sidebar::StoredNetworkConnection;
 use bennu_state::UserSettingsStore;
 use desktop_linux::{
-    DisplayRendererGpu, NetworkConnection, NetworkConnectionId, NetworkProtocol, TerminalEmulator,
+    DisplayRendererGpu, NetworkConnection, NetworkConnectionId, NetworkProtocol, TerminalChoice,
 };
 use file_core::{SortDirection, SortField};
 
@@ -55,7 +55,10 @@ network_connections = [
     assert!(parsed.show_hidden_files);
     assert_eq!(parsed.language_setting, UiLanguageSetting::System);
     assert_eq!(parsed.sidebar_width, 260.5);
-    assert_eq!(parsed.terminal_emulator, TerminalEmulator::Ghostty);
+    assert_eq!(
+        parsed.terminal_emulator,
+        TerminalChoice::DesktopEntry("com.mitchellh.ghostty.desktop".to_owned())
+    );
     assert_eq!(
         parsed.rendering_gpu_preference,
         RenderingGpuPreference::HighPerformanceGpu
@@ -93,8 +96,7 @@ fn app_config_toml_contains_only_startup_level_keys() {
     let path = temp_dir.path().join("config.toml");
     let app_config = AppConfig {
         rendering_gpu_preference: RenderingGpuPreference::HighPerformanceGpu,
-        search_content_indexing_enabled: false,
-        search_max_extract_bytes: 4096,
+        search_index_enabled: false,
     };
 
     app_config::save_app_config_at(
@@ -110,7 +112,7 @@ fn app_config_toml_contains_only_startup_level_keys() {
         .parse::<toml::Table>()
         .unwrap();
 
-    assert_eq!(document.len(), 3);
+    assert_eq!(document.len(), 2);
     assert_eq!(
         document
             .get("rendering_backend")
@@ -119,16 +121,11 @@ fn app_config_toml_contains_only_startup_level_keys() {
     );
     assert_eq!(
         document
-            .get("search_content_indexing_enabled")
+            .get("search_index_enabled")
             .and_then(toml::Value::as_bool),
         Some(false)
     );
-    assert_eq!(
-        document
-            .get("search_max_extract_bytes")
-            .and_then(toml::Value::as_integer),
-        Some(4096)
-    );
+
     for key in [
         "show_hidden_files",
         "sidebar_width",
@@ -154,8 +151,7 @@ fn writes_app_config_without_user_preferences() {
     let path = temp_dir.path().join("config.toml");
     let app_config = AppConfig {
         rendering_gpu_preference: RenderingGpuPreference::DisplayGpu,
-        search_content_indexing_enabled: true,
-        search_max_extract_bytes: 8192,
+        search_index_enabled: true,
     };
 
     app_config::save_app_config_at(
@@ -170,8 +166,7 @@ fn writes_app_config_without_user_preferences() {
     let content = fs::read_to_string(path).expect("read app config");
     assert!(content.starts_with("# Bennu application configuration\n"));
     assert!(content.contains("rendering_backend = \"display\""));
-    assert!(content.contains("search_content_indexing_enabled = true"));
-    assert!(content.contains("search_max_extract_bytes = 8192"));
+    assert!(content.contains("search_index_enabled = true"));
     assert!(!content.contains("show_hidden_files"));
     assert!(!content.contains("shortcuts"));
 }
@@ -183,8 +178,7 @@ fn user_preferences_round_trip_through_sqlite() {
     let store = UserSettingsStore::new(&state_database_path).expect("create state store");
     let app_config = AppConfig {
         rendering_gpu_preference: RenderingGpuPreference::HighPerformanceGpu,
-        search_content_indexing_enabled: false,
-        search_max_extract_bytes: 1234,
+        search_index_enabled: false,
     };
     let mut config = default_user_config();
     config.show_hidden_files = true;
@@ -237,7 +231,8 @@ fn user_preferences_round_trip_through_sqlite() {
         .list_view_preferences
         .select_sort_column(ListColumnKind::Size);
     config.list_directory_size_display_mode = ListDirectorySizeDisplayMode::RecursiveTotalSize;
-    config.terminal_emulator = TerminalEmulator::Ghostty;
+    config.terminal_emulator =
+        TerminalChoice::DesktopEntry("com.system76.CosmicTerm.desktop".to_owned());
     config.network_list_thumbnail_downloads_enabled = true;
     config
         .preview_size_limits
@@ -317,7 +312,10 @@ fn user_preferences_round_trip_through_sqlite() {
         loaded.list_directory_size_display_mode,
         ListDirectorySizeDisplayMode::RecursiveTotalSize
     );
-    assert_eq!(loaded.terminal_emulator, TerminalEmulator::Ghostty);
+    assert_eq!(
+        loaded.terminal_emulator,
+        TerminalChoice::DesktopEntry("com.system76.CosmicTerm.desktop".to_owned())
+    );
     assert!(loaded.network_list_thumbnail_downloads_enabled);
     assert_eq!(loaded.preview_size_limits.sqlite_bytes, 8 * 1024 * 1024);
     assert_eq!(loaded.search_history.entries(), ["images", "report"]);
@@ -886,6 +884,36 @@ fn media_preview_volume_roundtrips_as_a_percentage() {
     assert_eq!(stored.preview.media_preview_volume_percent, Some(35));
     let restored = UserPreferences::from_stored(stored, &default).preferences;
     assert_eq!(restored.media_preview_volume, 0.35);
+}
+
+#[test]
+fn blank_double_click_is_stored_and_unknown_values_are_reported() {
+    let default = default_user_config();
+    assert_eq!(default.blank_double_click, BlankDoubleClick::DEFAULT);
+    let mut config = default.clone();
+    config.blank_double_click = BlankDoubleClick::Run(ShortcutAction::SelectAll.into());
+    let mut stored = config.user_preferences().to_stored();
+    let restored = UserPreferences::from_stored(stored.clone(), &default).preferences;
+    assert_eq!(restored.blank_double_click, config.blank_double_click);
+
+    stored.blank_double_click = None;
+    let interpreted = UserPreferences::from_stored(stored.clone(), &default);
+    assert_eq!(
+        interpreted.preferences.blank_double_click,
+        BlankDoubleClick::DEFAULT
+    );
+    assert!(interpreted.unrecognized.into_keys().is_empty());
+
+    stored.blank_double_click = Some("delete".to_owned());
+    let interpreted = UserPreferences::from_stored(stored, &default);
+    assert_eq!(
+        interpreted.preferences.blank_double_click,
+        BlankDoubleClick::DEFAULT
+    );
+    assert_eq!(
+        interpreted.unrecognized.into_keys(),
+        vec!["blank_double_click"]
+    );
 }
 
 #[test]

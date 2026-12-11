@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -12,12 +13,30 @@ pub const MAX_CONFIGURED_PATH_BYTES: usize = 4_096;
 pub const MAX_CONFIGURED_TOTAL_PATH_BYTES: usize = 262_144;
 pub const MAX_EXTRACT_BYTES: u64 = 2_000_000;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchPathPreferences {
     #[serde(with = "serde_path_vec")]
     pub custom_roots: Vec<PathBuf>,
     #[serde(with = "serde_path_vec")]
     pub exclusions: Vec<PathBuf>,
+    /// 索引不索引文件内容。和位置放在一起：都决定索引里有什么，一起存、按同一个版本号切换。
+    /// 早先存下的配置没有这一项，按开读。
+    #[serde(default = "content_indexing_is_on_by_default")]
+    pub content_indexing_enabled: bool,
+}
+
+impl Default for SearchPathPreferences {
+    fn default() -> Self {
+        Self {
+            custom_roots: Vec::new(),
+            exclusions: Vec::new(),
+            content_indexing_enabled: content_indexing_is_on_by_default(),
+        }
+    }
+}
+
+fn content_indexing_is_on_by_default() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +111,7 @@ impl SearchPathPolicy {
         let preferences = SearchPathPreferences {
             custom_roots,
             exclusions,
+            content_indexing_enabled: preferences.content_indexing_enabled,
         };
         let mut roots = Vec::with_capacity(preferences.custom_roots.len() + 1);
         roots.push(home);
@@ -112,18 +132,7 @@ impl SearchPathPolicy {
     }
 
     pub fn decision<'a>(&'a self, path: &Path) -> SearchPathDecision<'a> {
-        let included = deepest_ancestor(&self.roots, path);
-        let excluded = deepest_ancestor(&self.preferences.exclusions, path);
-        match (included, excluded) {
-            (None, _) => SearchPathDecision::OutsideIndex,
-            (Some(root), None) => SearchPathDecision::Included { owning_root: root },
-            (Some(root), Some(boundary))
-                if root.components().count() > boundary.components().count() =>
-            {
-                SearchPathDecision::Included { owning_root: root }
-            }
-            (Some(_), Some(boundary)) => SearchPathDecision::Excluded { boundary },
-        }
+        path_decision(&self.roots, &self.preferences.exclusions, path)
     }
 
     pub fn change_to(&self, next: &Self) -> SearchPathPolicyChange {
@@ -238,6 +247,26 @@ fn normalize_absolute_path(path: &Path) -> Result<PathBuf, String> {
     Ok(normalized)
 }
 
+/// 离路径最近的根和排除边界谁更深，谁说了算：排除目录里再加的根照样索引。
+fn path_decision<'a>(
+    roots: &'a [PathBuf],
+    exclusions: &'a [PathBuf],
+    path: &Path,
+) -> SearchPathDecision<'a> {
+    let included = deepest_ancestor(roots, path);
+    let excluded = deepest_ancestor(exclusions, path);
+    match (included, excluded) {
+        (None, _) => SearchPathDecision::OutsideIndex,
+        (Some(root), None) => SearchPathDecision::Included { owning_root: root },
+        (Some(root), Some(boundary))
+            if root.components().count() > boundary.components().count() =>
+        {
+            SearchPathDecision::Included { owning_root: root }
+        }
+        (Some(_), Some(boundary)) => SearchPathDecision::Excluded { boundary },
+    }
+}
+
 fn deepest_ancestor<'a>(candidates: &'a [PathBuf], path: &Path) -> Option<&'a Path> {
     candidates
         .iter()
@@ -276,12 +305,31 @@ impl Default for SearchIndexConfig {
             excluded_paths: Vec::new(),
             unavailable_roots: Vec::new(),
             content_indexing_enabled: true,
-            max_extract_bytes: 2_000_000,
+            max_extract_bytes: MAX_EXTRACT_BYTES,
         }
     }
 }
 
 impl SearchIndexConfig {
+    /// 目录范围的查询能不能由索引回答：目录在某个根下、没被排除，所在的根当前挂着，从根往下一路
+    /// 没有建索引整棵跳过的目录（在 `~/.local/share` 里搜，家目录虽是根，`.local` 却没建过）。
+    /// 答不了的由调用方当场遍历；索引对它一无所知，查了只会是空的。
+    pub fn indexes_directory(&self, directory: &Path) -> bool {
+        match path_decision(&self.roots, &self.excluded_paths, directory) {
+            SearchPathDecision::Included { owning_root } => {
+                !self
+                    .unavailable_roots
+                    .iter()
+                    .any(|unavailable| unavailable == owning_root)
+                    && !directory
+                        .ancestors()
+                        .take_while(|ancestor| *ancestor != owning_root)
+                        .any(is_skipped_subtree)
+            }
+            SearchPathDecision::Excluded { .. } | SearchPathDecision::OutsideIndex => false,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.roots.len() > MAX_CONFIGURED_ROOTS + 1 {
             return Err(format!(
@@ -355,6 +403,7 @@ impl SearchIndexConfig {
             SearchPathPreferences {
                 custom_roots: self.roots[1..].to_vec(),
                 exclusions: self.excluded_paths.clone(),
+                content_indexing_enabled: self.content_indexing_enabled,
             },
         )
         .map(Some)
@@ -445,11 +494,7 @@ impl SearchExcludeRules {
         path: &Path,
     ) -> SearchTraversalDecision {
         match self.traversal_decision(active_root, path) {
-            SearchTraversalDecision::Included
-                if is_hidden_name(path.file_name())
-                    || has_ignored_directory_name(path.file_name())
-                    || path.join(".nomedia").is_file() =>
-            {
+            SearchTraversalDecision::Included if is_skipped_subtree(path) => {
                 SearchTraversalDecision::Excluded
             }
             decision => decision,
@@ -457,10 +502,7 @@ impl SearchExcludeRules {
     }
 
     pub fn should_skip_directory(&self, path: &Path) -> bool {
-        self.should_skip_path(path)
-            || is_hidden_name(path.file_name())
-            || has_ignored_directory_name(path.file_name())
-            || path.join(".nomedia").is_file()
+        self.should_skip_path(path) || is_skipped_subtree(path)
     }
 
     pub fn should_skip_path(&self, path: &Path) -> bool {
@@ -478,16 +520,14 @@ impl SearchExcludeRules {
     }
 }
 
-fn is_hidden_name(name: Option<&OsStr>) -> bool {
-    name.and_then(OsStr::to_str)
-        .is_some_and(|name| name.starts_with('.') && name != "." && name != "..")
-}
-
-fn has_ignored_directory_name(name: Option<&OsStr>) -> bool {
-    matches!(
-        name.and_then(OsStr::to_str),
-        Some(".git" | "node_modules" | "target" | ".cache")
-    )
+/// 建索引整棵跳过的目录：隐藏的（含 `.git`、`.cache`）、生成目录、放了 `.nomedia` 的。爬虫、监听和
+/// `indexes_directory` 共用这一条，「索引管不管这里」才和「索引里有没有这里」对得上。
+fn is_skipped_subtree(directory: &Path) -> bool {
+    directory
+        .file_name()
+        .map(OsStr::as_bytes)
+        .is_some_and(|name| name.starts_with(b".") || name == b"node_modules" || name == b"target")
+        || directory.join(".nomedia").is_file()
 }
 
 #[cfg(test)]
@@ -503,6 +543,29 @@ mod tests {
     #[test]
     fn default_content_payload_limit_is_two_decimal_megabytes() {
         assert_eq!(SearchIndexConfig::default().max_extract_bytes, 2_000_000);
+    }
+
+    #[test]
+    fn index_answers_directories_only_inside_available_unexcluded_roots() {
+        let config = SearchIndexConfig {
+            roots: vec![
+                PathBuf::from("/home/me"),
+                PathBuf::from("/home/me/private/kept"),
+                PathBuf::from("/mnt/usb"),
+            ],
+            excluded_paths: vec![PathBuf::from("/home/me/private")],
+            unavailable_roots: vec![PathBuf::from("/mnt/usb")],
+            ..SearchIndexConfig::default()
+        };
+
+        assert!(config.indexes_directory(Path::new("/home/me")));
+        assert!(config.indexes_directory(Path::new("/home/me/Documents/work")));
+        assert!(config.indexes_directory(Path::new("/home/me/private/kept/a")));
+        assert!(!config.indexes_directory(Path::new("/home/me/private")));
+        assert!(!config.indexes_directory(Path::new("/home/me/private/other")));
+        assert!(!config.indexes_directory(Path::new("/mnt/usb/photos")));
+        assert!(!config.indexes_directory(Path::new("/usr/share")));
+        assert!(!config.indexes_directory(Path::new("/home")));
     }
 
     #[test]
@@ -534,6 +597,7 @@ mod tests {
                     PathBuf::from("/archive/private"),
                     PathBuf::from("/outside/secret"),
                 ],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -592,6 +656,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("/a/b/c")],
                 exclusions: vec![PathBuf::from("/a/b"), PathBuf::from("/a/b/c/tmp")],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -633,6 +698,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("/archive")],
                 exclusions: vec![PathBuf::from("/a/b")],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -641,6 +707,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("/archive"), PathBuf::from("/mnt/disk")],
                 exclusions: vec![PathBuf::from("/a/b/c/tmp")],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -671,6 +738,7 @@ mod tests {
                     PathBuf::from("/missing/root"),
                 ],
                 exclusions: vec![PathBuf::from("/future/./excluded")],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -692,6 +760,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("relative")],
                 exclusions: Vec::new(),
+                ..Default::default()
             },
         )
         .is_err());
@@ -700,6 +769,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("/home/me")],
                 exclusions: Vec::new(),
+                ..Default::default()
             },
         )
         .is_err());
@@ -708,6 +778,7 @@ mod tests {
             SearchPathPreferences {
                 custom_roots: vec![PathBuf::from("/data/root")],
                 exclusions: vec![PathBuf::from("/data/./root")],
+                ..Default::default()
             },
         )
         .is_err());

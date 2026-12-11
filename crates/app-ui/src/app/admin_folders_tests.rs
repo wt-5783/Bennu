@@ -7,7 +7,7 @@ use super::*;
 use crate::app::global_error::{recorded_global_error_count, reset_recorded_global_errors};
 use crate::config;
 use crate::model::{
-    BrowserViewMode, DirectoryLoadFailure, DirectoryOrderPhase, ExpandedDirectory,
+    BrowserViewMode, ClipboardBatch, DirectoryLoadFailure, DirectoryOrderPhase, ExpandedDirectory,
     ExpandedDirectoryStatus, FileMenuPlace, HistoryEntry, LandingFolder, PendingOperation,
     ReadFailureReason, TransferConflictMode, TransferSources,
 };
@@ -198,8 +198,6 @@ fn a_folder_already_known_to_be_locked_asks_without_leaving_the_columns() {
             FileKind::Directory,
             EntryMetadata::default(),
             false,
-            false,
-            false,
         )]
         .into(),
     );
@@ -290,7 +288,11 @@ fn a_listing_for_an_earlier_visit_is_ignored() {
         path: PathBuf::from("/srv/locked"),
         generation: browser.pane().directory_load_generation,
     };
-    drop(browser.update(Message::PaneUp(browser.active_pane_id())));
+    drop(browser.update(Message::Toolbar(
+        crate::app::toolbar::ToolbarMessage::Pressed(crate::shortcuts::ShortcutTarget::Builtin(
+            crate::shortcuts::ShortcutAction::NavigateUp,
+        )),
+    )));
     drop(
         browser.update(Message::AdminFolder(AdminFolderMessage::Listed(
             stale,
@@ -320,7 +322,11 @@ fn folders_inside_stay_administrator_and_back_and_up_follow() {
         browser.tab().location,
         BrowserLocation::Administrator(PathBuf::from("/srv/locked"))
     );
-    drop(browser.update(Message::PaneUp(browser.active_pane_id())));
+    drop(browser.update(Message::Toolbar(
+        crate::app::toolbar::ToolbarMessage::Pressed(crate::shortcuts::ShortcutTarget::Builtin(
+            crate::shortcuts::ShortcutAction::NavigateUp,
+        )),
+    )));
     assert_eq!(
         browser.tab().location,
         BrowserLocation::Administrator(PathBuf::from("/srv"))
@@ -359,6 +365,10 @@ fn hidden_entries_follow_the_setting_and_broken_links_are_marked() {
             admin_entry(".bashrc", AdminEntryKind::File),
             admin_entry("dangling", AdminEntryKind::BrokenSymlink),
             admin_entry("a", AdminEntryKind::Directory),
+            AdminEntry {
+                is_symlink: true,
+                ..admin_entry("linked", AdminEntryKind::Directory)
+            },
         ],
         &ScanOptions::default(),
     );
@@ -366,13 +376,18 @@ fn hidden_entries_follow_the_setting_and_broken_links_are_marked() {
         .iter()
         .map(|entry| entry.path().to_path_buf())
         .collect::<Vec<_>>();
+    // 链接和普通浏览一样按链接本身排（在文件里），指向什么另记。
     assert_eq!(
         names,
-        ["/root/a", "/root/b.txt", "/root/dangling"].map(PathBuf::from)
+        ["/root/a", "/root/b.txt", "/root/dangling", "/root/linked"].map(PathBuf::from)
     );
     let dangling = &entries[2];
-    assert!(dangling.is_symlink() && dangling.is_broken_symlink());
+    assert_eq!(dangling.kind(), FileKind::Symlink);
+    assert!(dangling.is_broken_symlink());
     assert_eq!(dangling.metadata().owner_name.as_deref(), Some("root"));
+    let linked = &entries[3];
+    assert_eq!(linked.kind(), FileKind::Symlink);
+    assert_eq!(linked.followed_kind(), FileKind::Directory);
 }
 
 #[test]
@@ -390,8 +405,6 @@ fn only_folders_the_user_cannot_enter_offer_opening_as_administrator() {
             path.to_path_buf(),
             FileKind::Directory,
             EntryMetadata::default(),
-            false,
-            false,
             false,
         )
     };
@@ -442,7 +455,7 @@ fn copying_inside_an_administrator_folder_remembers_how_to_read_the_files() {
     drop(browser.copy_selected());
 
     assert!(matches!(
-        &browser.pending_operation,
+        browser.clipboard_batch.as_ref().map(ClipboardBatch::operation),
         Some(PendingOperation::Copy(TransferSources { paths, access: FileAccess::Administrator }))
             if paths == &vec![PathBuf::from("/srv/locked/secret.txt")]
     ));

@@ -444,10 +444,10 @@ fn cache_only_thumbnail_miss_does_not_block_later_generation() {
         .pop()
         .expect("cache-only work");
 
-    drop(browser.accept_thumbnail_batch(vec![ThumbnailLoadOutcome {
+    drop(browser.accept_thumbnail(ThumbnailLoadOutcome {
         work,
         result: ThumbnailLoadResult::CacheMiss,
-    }]));
+    }));
     browser.thumbnail_cache.enqueue_request(
         request,
         ThumbnailPurpose::List,
@@ -597,6 +597,42 @@ fn thumbnail_result_for_removed_entry_is_not_requeued() {
     assert!(browser.thumbnail_cache.take_next_batch().is_empty());
 }
 
+/// 封面图多半不在哪个列表里（在文件夹自己里面，或者别的目录）：结果按画它的那个文件夹认，
+/// 文件夹还列着就要，不在了就不要。
+#[test]
+fn a_cover_result_is_matched_against_the_folder_it_is_shown_on() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("album");
+    let cover = root.path().join("pictures/cover.png");
+    std::fs::create_dir_all(cover.parent().unwrap()).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&cover, b"png").unwrap();
+    let report = file_core::change_folder_styles(
+        std::slice::from_ref(&folder),
+        &file_core::FolderStyleEdit::Cover(Some(cover.clone())),
+    );
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let folder_entry = directory_entry(folder);
+    file_core::read_entry_attributes(std::slice::from_ref(&folder_entry));
+    let request =
+        ThumbnailRequest::for_entry(&folder_entry, LIST_THUMBNAIL_EDGE).expect("cover request");
+    assert_eq!(request.source, cover);
+    let (mut browser, _) = FileBrowser::new(ui_thread_startup_config());
+    browser.tab_mut().location = BrowserLocation::Directory(root.path().to_path_buf());
+    browser.tab_mut().entries = vec![folder_entry].into();
+
+    for view_mode in [BrowserViewMode::List, BrowserViewMode::Icons] {
+        browser.tab_mut().choose_view_mode(view_mode);
+        assert!(
+            browser.is_current_thumbnail_request(&request),
+            "{view_mode:?}"
+        );
+    }
+
+    browser.tab_mut().entries = Vec::new().into();
+    assert!(!browser.is_current_thumbnail_request(&request));
+}
+
 fn browser_with_inactive_image_pane() -> (FileBrowser, BrowserPaneId, PathBuf, DirectoryEntry) {
     browser_with_inactive_pane_image("/inactive/photo.png")
 }
@@ -632,14 +668,7 @@ fn browser_with_inactive_pane_image(
 }
 
 fn directory_entry(path: PathBuf) -> DirectoryEntry {
-    DirectoryEntry::new(
-        path,
-        FileKind::Directory,
-        EntryMetadata::default(),
-        false,
-        false,
-        false,
-    )
+    DirectoryEntry::new(path, FileKind::Directory, EntryMetadata::default(), false)
 }
 
 fn image_entry(path: &str) -> DirectoryEntry {
@@ -652,8 +681,6 @@ fn image_entry(path: &str) -> DirectoryEntry {
             ..EntryMetadata::default()
         },
         false,
-        false,
-        false,
     )
 }
 
@@ -665,8 +692,6 @@ fn pending_image_entry(path: &str) -> DirectoryEntry {
             filesystem_availability: DirectoryMetadataAvailability::Pending,
             ..EntryMetadata::default()
         },
-        false,
-        false,
         false,
     )
 }
@@ -693,4 +718,87 @@ fn mount_network_root(browser: &mut FileBrowser, mount_path: &str) {
         id,
         NetworkMountState::Mounted(PathBuf::from(mount_path)),
     )]);
+}
+
+/// 一张做完就腾出它那一路、马上开始排着的下一张，同时在做的别的不用等：一张大图解一秒多时，另外几路
+/// 照样一张接一张做小图。
+#[test]
+fn a_finished_thumbnail_frees_its_slot_while_the_others_are_still_running() {
+    let (mut browser, _) = FileBrowser::new(ui_thread_startup_config());
+    let requests: Vec<ThumbnailRequest> = (0..20)
+        .map(|index| {
+            ThumbnailRequest::for_entry(
+                &image_entry(&format!("/workspace/{index}.png")),
+                LIST_THUMBNAIL_EDGE,
+            )
+            .unwrap()
+        })
+        .collect();
+    for request in &requests {
+        browser.thumbnail_cache.enqueue_request(
+            request.clone(),
+            ThumbnailPurpose::List,
+            ThumbnailPriority::Visible,
+        );
+    }
+    let mut running = browser.thumbnail_cache.take_next_batch();
+    let slots = running.len();
+    assert!(slots >= 2);
+    let finished = running.remove(0);
+
+    drop(browser.accept_thumbnail(ThumbnailLoadOutcome {
+        work: finished.clone(),
+        result: ThumbnailLoadResult::Failed("slow neighbours".to_owned()),
+    }));
+
+    assert!(!browser.thumbnail_cache.is_in_flight(&finished.key()));
+    for still_running in &running {
+        assert!(browser.thumbnail_cache.is_in_flight(&still_running.key()));
+    }
+    let started = requests
+        .iter()
+        .filter(|request| browser.thumbnail_cache.is_in_flight(&request.key()))
+        .count();
+    assert_eq!(
+        started, slots,
+        "the freed slot is taken by the next queued thumbnail"
+    );
+}
+
+/// 每张各自回来：一批几张就是几条消息，每条一张。
+#[tokio::test]
+async fn each_thumbnail_comes_back_as_its_own_message() {
+    use iced::futures::StreamExt;
+    let cache = tempfile::tempdir().unwrap();
+    let works: Vec<ThumbnailWork> = (0..3)
+        .map(|index| ThumbnailWork {
+            request: ThumbnailRequest::for_entry(
+                &image_entry(&format!("/workspace/missing-{index}.png")),
+                LIST_THUMBNAIL_EDGE,
+            )
+            .unwrap(),
+            purpose: ThumbnailPurpose::List,
+            priority: ThumbnailPriority::Visible,
+            load_policy: ThumbnailLoadPolicy::CacheOnly,
+            scope: None,
+        })
+        .collect();
+
+    let stream = iced_runtime::task::into_stream(crate::commands::thumbnail_commands(
+        cache.path().to_path_buf(),
+        works,
+    ))
+    .expect("thumbnail tasks run");
+    let messages: Vec<_> = stream.collect().await;
+
+    let sources: HashSet<PathBuf> = messages
+        .into_iter()
+        .map(|message| match message {
+            iced_runtime::Action::Output(Message::ThumbnailLoaded(outcome)) => {
+                outcome.work.request.source
+            }
+            _ => panic!("only thumbnail results come back"),
+        })
+        .collect();
+    assert_eq!(sources.len(), 3);
 }

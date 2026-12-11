@@ -55,7 +55,8 @@ pub(crate) use scan::{scan_location, DirectoryListing, DirectoryScanResult};
 use scrollbar::ScrollbarViewport;
 pub(crate) use scrollbar::SessionScrollRegion;
 pub(crate) use sidebar::{
-    load_sidebar_dynamic, load_sidebar_places, PickerSidebarState, SidebarEntryId,
+    load_bennu_folders, load_devices, load_folder_styles, load_network_states, load_sidebar_places,
+    load_tags, PickerSidebarState, SidebarEntryId, SidebarPart,
 };
 
 pub(crate) use address_editing::PathSuggestionDirection;
@@ -573,14 +574,14 @@ impl PickerSession {
                 self.accept_thumbnail_ready(request, outcome);
                 SessionEffect::None
             }
-            SessionMessage::SidebarPlacesLoaded(places) => self.accept_sidebar_places(*places),
-            SessionMessage::SidebarDynamicLoaded(dynamic) => self.accept_sidebar_dynamic(*dynamic),
+            SessionMessage::SidebarPartLoaded(part) => self.accept_sidebar_part(*part),
             SessionMessage::SidebarLocationPressed { path } => self.sidebar_location_pressed(path),
             SessionMessage::SidebarTrashPressed => self.sidebar_trash_pressed(),
             SessionMessage::SidebarSmartFolderPressed { query } => {
                 self.sidebar_smart_folder_pressed(query)
             }
-            SessionMessage::SidebarTagPressed { tag } => self.sidebar_tag_pressed(&tag),
+            SessionMessage::SidebarTagPressed { filter } => self.sidebar_tag_pressed(filter),
+            SessionMessage::SidebarTagFoldToggled { key } => self.sidebar_tag_fold_toggled(key),
             SessionMessage::SidebarDevicePressed { id } => self.sidebar_device_pressed(id),
             SessionMessage::SidebarConnectionPressed { id } => self.sidebar_connection_pressed(id),
             SessionMessage::SidebarDeviceActionFinished { id, outcome } => {
@@ -706,7 +707,7 @@ impl PickerSession {
         (self.show_hidden || !entry.is_hidden())
             && (self
                 .active_filter
-                .entry_allowed(&entry.name().to_string_lossy(), entry.kind())
+                .entry_allowed(&entry.name().to_string_lossy(), entry.followed_kind())
                 || self.conversion_target_of_rejected(entry).is_some())
     }
 
@@ -751,10 +752,9 @@ impl PickerSession {
     /// `SessionEffect::ScanDirectory` 发出，结果由 `apply_scan` 按
     /// 路径回填。
     fn toggle_expansion(&mut self, path: &Path) -> SessionEffect {
-        let is_directory = self
-            .rows
-            .iter()
-            .any(|row| row.entry.path() == path && row.entry.kind() == FileKind::Directory);
+        let is_directory = self.rows.iter().any(|row| {
+            row.entry.path() == path && row.entry.followed_kind() == FileKind::Directory
+        });
         if !is_directory {
             return SessionEffect::None;
         }
