@@ -15,11 +15,17 @@ use crate::storage_device_visibility::{
 };
 use thiserror::Error;
 use udisks2::zbus::names::OwnedInterfaceName;
-use udisks2::zbus::zvariant::{OwnedObjectPath, OwnedValue};
+use udisks2::zbus::zvariant::{Array, ObjectPath, OwnedObjectPath, OwnedValue, Str};
 use udisks2::{standard_options, Client};
 
+const BLOCK_INTERFACE: &str = "org.freedesktop.UDisks2.Block";
+const DRIVE_INTERFACE: &str = "org.freedesktop.UDisks2.Drive";
 pub(crate) const FILESYSTEM_INTERFACE: &str = "org.freedesktop.UDisks2.Filesystem";
 const LOOP_INTERFACE: &str = "org.freedesktop.UDisks2.Loop";
+
+type InterfaceProperties = HashMap<String, OwnedValue>;
+type ObjectInterfaces = HashMap<OwnedInterfaceName, InterfaceProperties>;
+type ManagedObjects = HashMap<OwnedObjectPath, ObjectInterfaces>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StorageDeviceId {
@@ -205,33 +211,43 @@ fn merge_storage_device_results(
 
 async fn load_udisks_storage_devices() -> Result<Vec<StorageDevice>, StorageDeviceError> {
     let client = Client::new().await?;
+    // 一次 GetManagedObjects 已经带齐全部 Block/Filesystem/Loop/Drive 属性；
+    // 直接从这份快照解析，避免 udisks2::Object::{block,filesystem,loop,drive}
+    // 每次重新发一次全量 GetManagedObjects 造成的 O(N²) D-Bus 风暴。
     let managed_objects = client.object_manager().get_managed_objects().await?;
     let user = DesktopUserContext::from_process_environment();
+    Ok(storage_devices_from_managed_objects(
+        &managed_objects,
+        &user,
+    ))
+}
+
+fn storage_devices_from_managed_objects(
+    managed_objects: &ManagedObjects,
+    user: &DesktopUserContext,
+) -> Vec<StorageDevice> {
     let mut devices = Vec::new();
 
-    for (object_path, interfaces) in &managed_objects {
+    for (object_path, interfaces) in managed_objects {
         let content = match udisks_row_kind(interfaces) {
             UdisksRowKind::Skipped => continue,
-            UdisksRowKind::Filesystem => {
-                RowContent::Filesystem(client.object(object_path.clone())?)
-            }
+            UdisksRowKind::Filesystem => RowContent::Filesystem(object_path.clone()),
             UdisksRowKind::Encrypted { cleartext: None } => RowContent::Locked,
             UdisksRowKind::Encrypted {
                 cleartext: Some(cleartext),
             } => match managed_objects.get(&cleartext) {
                 Some(cleartext_interfaces) if has_filesystem(cleartext_interfaces) => {
-                    RowContent::Filesystem(client.object(cleartext)?)
+                    RowContent::Filesystem(cleartext)
                 }
                 _ => RowContent::NoFilesystem,
             },
         };
         let row = UdisksRow {
-            id: object_path.clone(),
-            device: client.object(object_path.clone())?,
+            id: object_path,
+            interfaces,
             content,
-            is_loop_device: has_interface(interfaces, LOOP_INTERFACE),
         };
-        if let Some(device) = storage_device_from_row(&client, row, &user).await? {
+        if let Some(device) = storage_device_from_row(managed_objects, row, user) {
             devices.push(device);
         }
     }
@@ -242,7 +258,7 @@ async fn load_udisks_storage_devices() -> Result<Vec<StorageDevice>, StorageDevi
             .cmp(&right.label.to_lowercase())
             .then_with(|| left.id.cmp(&right.id))
     });
-    Ok(devices)
+    devices
 }
 
 pub async fn mount_storage_device(id: StorageDeviceId) -> Result<PathBuf, StorageDeviceError> {
@@ -337,102 +353,86 @@ pub async fn eject_or_power_off_storage_device(
     }
 }
 
-/// 设备列表里的一行。`device` 是这一行自己：普通分区，或加密分区的承载设备；`content`
+/// 设备列表里的一行。`interfaces` 是这一行自己：普通分区，或加密分区的承载设备；`content`
 /// 是要显示、挂载的文件系统，普通分区就是它自己，加密分区解锁后是明文设备。
-struct UdisksRow {
-    id: OwnedObjectPath,
-    device: udisks2::Object,
+struct UdisksRow<'a> {
+    id: &'a OwnedObjectPath,
+    interfaces: &'a ObjectInterfaces,
     content: RowContent,
-    is_loop_device: bool,
 }
 
 enum RowContent {
-    Filesystem(udisks2::Object),
+    Filesystem(OwnedObjectPath),
     /// 锁着的加密分区。
     Locked,
     /// 解锁了，但里面不是能直接挂载的文件系统（LVM 等）。
     NoFilesystem,
 }
 
-async fn storage_device_from_row(
-    client: &Client,
-    row: UdisksRow,
+fn storage_device_from_row(
+    managed_objects: &ManagedObjects,
+    row: UdisksRow<'_>,
     user: &DesktopUserContext,
-) -> Result<Option<StorageDevice>, StorageDeviceError> {
-    let block = row.device.block().await?;
+) -> Option<StorageDevice> {
+    let block = interface_props(row.interfaces, BLOCK_INTERFACE)?;
     let (content_block, mount_points) = match &row.content {
-        RowContent::Filesystem(content) => {
-            let mount_points = content
-                .filesystem()
-                .await?
-                .mount_points()
-                .await?
+        RowContent::Filesystem(content_path) => {
+            let content_interfaces = managed_objects.get(content_path)?;
+            let filesystem = interface_props(content_interfaces, FILESYSTEM_INTERFACE)?;
+            let mount_points = prop_bytestring_list(filesystem, "MountPoints")
                 .into_iter()
                 .filter_map(path_from_udisks_bytes)
                 .collect::<Vec<_>>();
-            (Some(content.block().await?), mount_points)
+            let content_block = interface_props(content_interfaces, BLOCK_INTERFACE)?;
+            (Some(content_block), mount_points)
         }
         RowContent::Locked | RowContent::NoFilesystem => (None, Vec::new()),
     };
     // 解锁了就按里面的文件系统判（GVfs 对明文设备的判法）；锁着按加密分区自己。
-    let shown_block = content_block.as_ref().unwrap_or(&block);
-    let configuration = udisks_configuration(shown_block).await;
+    let shown_block = content_block.unwrap_or(block);
+    let configuration = udisks_configuration(shown_block);
     let facts = UdisksVisibilityFacts {
-        hint_ignore: block.hint_ignore().await.unwrap_or(false)
-            || shown_block.hint_ignore().await.unwrap_or(false),
+        hint_ignore: prop_bool(block, "HintIgnore") || prop_bool(shown_block, "HintIgnore"),
         fstab_entries: configuration.fstab_entries,
         crypttab_visibility: configuration.crypttab_visibility,
         mount_points: mount_points.clone(),
-        loop_setup_by_uid: if row.is_loop_device {
-            match row.device.r#loop().await {
-                Ok(loop_device) => loop_device.setup_by_uid().await.ok(),
-                Err(_) => None,
-            }
-        } else {
-            None
-        },
+        loop_setup_by_uid: interface_props(row.interfaces, LOOP_INTERFACE)
+            .and_then(|loop_props| prop_u32(loop_props, "SetupByUID")),
     };
     if !udisks_device_is_visible(&facts, user) {
-        return Ok(None);
+        return None;
     }
 
-    let drive = client.drive_for_block(&block).await.ok();
-    let is_removable = if let Some(drive) = drive.as_ref() {
-        drive.removable().await.unwrap_or(false)
-            || drive.media_removable().await.unwrap_or(false)
+    let drive = prop_object_path(block, "Drive")
+        .and_then(|drive_path| managed_objects.get(&drive_path))
+        .and_then(|drive_interfaces| interface_props(drive_interfaces, DRIVE_INTERFACE));
+    let is_removable = drive.is_some_and(|drive| {
+        prop_bool(drive, "Removable")
+            || prop_bool(drive, "MediaRemovable")
             || matches!(
-                drive.connection_bus().await.as_deref(),
-                Ok("usb") | Ok("firewire")
+                prop_string(drive, "ConnectionBus").as_str(),
+                "usb" | "firewire"
             )
-    } else {
-        false
-    };
-    let device_path = match block
-        .preferred_device()
-        .await
-        .ok()
+    });
+    let device_path = prop_bytestring(block, "PreferredDevice")
         .and_then(path_from_udisks_bytes)
-    {
-        Some(path) => Some(path),
-        None => block.device().await.ok().and_then(path_from_udisks_bytes),
-    };
-    let filesystem_type = shown_block.id_type().await.unwrap_or_default();
-    let size_bytes = shown_block.size().await.unwrap_or(0);
-    let (can_eject, can_power_off, drive_label) = if let Some(drive) = drive.as_ref() {
-        (
-            drive.ejectable().await.unwrap_or(false),
-            drive.can_power_off().await.unwrap_or(false),
+        .or_else(|| prop_bytestring(block, "Device").and_then(path_from_udisks_bytes));
+    let filesystem_type = prop_string(shown_block, "IdType");
+    let size_bytes = prop_u64(shown_block, "Size");
+    let (can_eject, can_power_off, drive_label) = match drive {
+        Some(drive) => (
+            prop_bool(drive, "Ejectable"),
+            prop_bool(drive, "CanPowerOff"),
             Some(DriveLabelParts {
-                vendor: drive.vendor().await.unwrap_or_default(),
-                model: drive.model().await.unwrap_or_default(),
+                vendor: prop_string(drive, "Vendor"),
+                model: prop_string(drive, "Model"),
             }),
-        )
-    } else {
-        (false, false, None)
+        ),
+        None => (false, false, None),
     };
     let label = storage_device_label(
-        shown_block.hint_name().await.unwrap_or_default(),
-        shown_block.id_label().await.unwrap_or_default(),
+        prop_string(shown_block, "HintName"),
+        prop_string(shown_block, "IdLabel"),
         drive_label,
         device_path.as_deref(),
         &filesystem_type,
@@ -446,7 +446,7 @@ async fn storage_device_from_row(
     let can_mount = !matches!(row.content, RowContent::NoFilesystem);
 
     let can_unmount = mount_state.is_mounted();
-    Ok(Some(StorageDevice {
+    Some(StorageDevice {
         id: StorageDeviceId::UdisksObject(row.id.to_string()),
         label,
         device_path,
@@ -466,7 +466,7 @@ async fn storage_device_from_row(
         } else {
             None
         },
-    }))
+    })
 }
 
 /// `Block.Configuration` 里和可见性有关的部分：fstab 行和 crypttab 的 `x-gvfs-show` / `x-gvfs-hide`。
@@ -476,8 +476,20 @@ struct UdisksConfiguration {
     crypttab_visibility: Option<bool>,
 }
 
-async fn udisks_configuration(block: &udisks2::block::BlockProxy<'_>) -> UdisksConfiguration {
-    let Ok(configuration) = block.configuration().await else {
+fn udisks_configuration(block: &InterfaceProperties) -> UdisksConfiguration {
+    let Some(raw) = block.get("Configuration") else {
+        return UdisksConfiguration::default();
+    };
+    let Ok(array) = raw.downcast_ref::<Array<'_>>() else {
+        return UdisksConfiguration::default();
+    };
+    if array.is_empty() {
+        return UdisksConfiguration::default();
+    }
+    let Ok(cloned) = raw.try_clone() else {
+        return UdisksConfiguration::default();
+    };
+    let Ok(configuration) = Vec::<(String, HashMap<String, OwnedValue>)>::try_from(cloned) else {
         return UdisksConfiguration::default();
     };
     let mut parsed = UdisksConfiguration::default();
@@ -527,9 +539,7 @@ fn gvfs_visibility_override(options: &str) -> Option<bool> {
 /// UDisks encodes `fstab` fields as `ay` bytestrings, which zvariant surfaces
 /// as an array of `u8` values.
 fn udisks_bytestring_value(value: &OwnedValue) -> Option<Vec<u8>> {
-    let array = value
-        .downcast_ref::<udisks2::zbus::zvariant::Array>()
-        .ok()?;
+    let array = value.downcast_ref::<Array<'_>>().ok()?;
     array
         .iter()
         .map(|item| item.downcast_ref::<u8>())
@@ -537,11 +547,71 @@ fn udisks_bytestring_value(value: &OwnedValue) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn has_interface(
-    interfaces: &HashMap<OwnedInterfaceName, HashMap<String, OwnedValue>>,
+fn interface_props<'a>(
+    interfaces: &'a ObjectInterfaces,
     expected: &str,
-) -> bool {
-    interfaces.keys().any(|name| name.as_str() == expected)
+) -> Option<&'a InterfaceProperties> {
+    interfaces
+        .iter()
+        .find(|(name, _)| name.as_str() == expected)
+        .map(|(_, props)| props)
+}
+
+fn prop_bool(props: &InterfaceProperties, key: &str) -> bool {
+    props
+        .get(key)
+        .and_then(|value| value.downcast_ref::<bool>().ok())
+        .unwrap_or(false)
+}
+
+fn prop_u32(props: &InterfaceProperties, key: &str) -> Option<u32> {
+    props
+        .get(key)
+        .and_then(|value| value.downcast_ref::<u32>().ok())
+}
+
+fn prop_u64(props: &InterfaceProperties, key: &str) -> u64 {
+    props
+        .get(key)
+        .and_then(|value| value.downcast_ref::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn prop_string(props: &InterfaceProperties, key: &str) -> String {
+    props
+        .get(key)
+        .and_then(|value| value.downcast_ref::<Str<'_>>().ok())
+        .map(|text| text.to_string())
+        .unwrap_or_default()
+}
+
+fn prop_object_path(props: &InterfaceProperties, key: &str) -> Option<OwnedObjectPath> {
+    let path = props.get(key)?.downcast_ref::<ObjectPath<'_>>().ok()?;
+    (path.as_str() != "/").then(|| path.into())
+}
+
+fn prop_bytestring(props: &InterfaceProperties, key: &str) -> Option<Vec<u8>> {
+    props.get(key).and_then(udisks_bytestring_value)
+}
+
+fn prop_bytestring_list(props: &InterfaceProperties, key: &str) -> Vec<Vec<u8>> {
+    let Some(array) = props
+        .get(key)
+        .and_then(|value| value.downcast_ref::<Array<'_>>().ok())
+    else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .filter_map(|item| {
+            let bytes = item.downcast_ref::<Array<'_>>().ok()?;
+            bytes
+                .iter()
+                .map(|byte| byte.downcast_ref::<u8>())
+                .collect::<Result<Vec<u8>, _>>()
+                .ok()
+        })
+        .collect()
 }
 
 struct DriveLabelParts {
@@ -712,5 +782,200 @@ mod tests {
 
         assert!(snapshot.devices.is_empty());
         assert_eq!(snapshot.provider_failures.len(), 2);
+    }
+
+    fn iface_name(name: &str) -> OwnedInterfaceName {
+        OwnedInterfaceName::try_from(name).unwrap()
+    }
+
+    fn obj_path(path: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(path).unwrap()
+    }
+
+    fn owned_bytes(bytes: &[u8]) -> OwnedValue {
+        OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(bytes.to_vec())).unwrap()
+    }
+
+    fn owned_path(path: &OwnedObjectPath) -> OwnedValue {
+        OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(path.as_ref())).unwrap()
+    }
+
+    fn test_user() -> DesktopUserContext {
+        DesktopUserContext {
+            home_dir: PathBuf::from("/home/alarm"),
+            user_name: "alarm".to_owned(),
+            uid: Some(1000),
+        }
+    }
+
+    #[test]
+    fn managed_objects_snapshot_parses_usb_loop_encrypted_and_fstab_without_extra_rpcs() {
+        let mut objects: ManagedObjects = HashMap::new();
+
+        // 1. Removable USB drive + mounted partition
+        let drive_path = obj_path("/org/freedesktop/UDisks2/drives/USB_STICK");
+        let mut drive_props = InterfaceProperties::new();
+        drive_props.insert("Removable".into(), OwnedValue::from(true));
+        drive_props.insert("ConnectionBus".into(), OwnedValue::from(Str::from("usb")));
+        drive_props.insert("CanPowerOff".into(), OwnedValue::from(true));
+        drive_props.insert("Ejectable".into(), OwnedValue::from(false));
+        drive_props.insert("Vendor".into(), OwnedValue::from(Str::from("SanDisk")));
+        drive_props.insert("Model".into(), OwnedValue::from(Str::from("Ultra")));
+        objects.insert(
+            drive_path.clone(),
+            HashMap::from([(iface_name(DRIVE_INTERFACE), drive_props)]),
+        );
+
+        let usb_path = obj_path("/org/freedesktop/UDisks2/block_devices/sdb1");
+        let mut usb_block = InterfaceProperties::new();
+        usb_block.insert("HintIgnore".into(), OwnedValue::from(false));
+        usb_block.insert("Drive".into(), owned_path(&drive_path));
+        usb_block.insert("PreferredDevice".into(), owned_bytes(b"/dev/sdb1\0"));
+        usb_block.insert("IdType".into(), OwnedValue::from(Str::from("exfat")));
+        usb_block.insert("IdLabel".into(), OwnedValue::from(Str::from("MY_USB")));
+        usb_block.insert("Size".into(), OwnedValue::from(64_000_000_000u64));
+        let mut usb_fs = InterfaceProperties::new();
+        usb_fs.insert(
+            "MountPoints".into(),
+            OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(vec![
+                b"/run/media/alarm/MY_USB\0".to_vec(),
+            ]))
+            .unwrap(),
+        );
+        objects.insert(
+            usb_path.clone(),
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), usb_block),
+                (iface_name(FILESYSTEM_INTERFACE), usb_fs),
+            ]),
+        );
+
+        // 2. Loop device set up by another non-root user -> hidden
+        let loop_path = obj_path("/org/freedesktop/UDisks2/block_devices/loop11");
+        let mut loop_block = InterfaceProperties::new();
+        loop_block.insert("HintIgnore".into(), OwnedValue::from(false));
+        loop_block.insert("Drive".into(), owned_path(&obj_path("/")));
+        loop_block.insert("IdType".into(), OwnedValue::from(Str::from("ext4")));
+        let mut loop_iface = InterfaceProperties::new();
+        loop_iface.insert("SetupByUID".into(), OwnedValue::from(1001u32));
+        objects.insert(
+            loop_path,
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), loop_block),
+                (iface_name(FILESYSTEM_INTERFACE), InterfaceProperties::new()),
+                (iface_name(LOOP_INTERFACE), loop_iface),
+            ]),
+        );
+
+        // 2b. HintIgnore=true system partition -> hidden
+        let ignored_path = obj_path("/org/freedesktop/UDisks2/block_devices/sda30");
+        let mut ignored_block = InterfaceProperties::new();
+        ignored_block.insert("HintIgnore".into(), OwnedValue::from(true));
+        ignored_block.insert("Drive".into(), owned_path(&obj_path("/")));
+        objects.insert(
+            ignored_path,
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), ignored_block),
+                (iface_name(FILESYSTEM_INTERFACE), InterfaceProperties::new()),
+            ]),
+        );
+
+        // 3. System partition under /mnt with fstab x-gvfs-show -> visible
+        let fstab_path = obj_path("/org/freedesktop/UDisks2/block_devices/nvme0n1p3");
+        let mut fstab_block = InterfaceProperties::new();
+        fstab_block.insert("HintIgnore".into(), OwnedValue::from(false));
+        fstab_block.insert("Drive".into(), owned_path(&obj_path("/")));
+        fstab_block.insert("Device".into(), owned_bytes(b"/dev/nvme0n1p3\0"));
+        fstab_block.insert("IdType".into(), OwnedValue::from(Str::from("ext4")));
+        fstab_block.insert("IdLabel".into(), OwnedValue::from(Str::from("Data")));
+        let mut fstab_row: HashMap<String, OwnedValue> = HashMap::new();
+        fstab_row.insert("dir".into(), owned_bytes(b"/mnt/data\0"));
+        fstab_row.insert("opts".into(), owned_bytes(b"defaults,x-gvfs-show\0"));
+        fstab_block.insert(
+            "Configuration".into(),
+            OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(vec![(
+                "fstab".to_owned(),
+                fstab_row,
+            )]))
+            .unwrap(),
+        );
+        let mut fstab_fs = InterfaceProperties::new();
+        fstab_fs.insert(
+            "MountPoints".into(),
+            OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(vec![
+                b"/mnt/data\0".to_vec(),
+            ]))
+            .unwrap(),
+        );
+        objects.insert(
+            fstab_path.clone(),
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), fstab_block),
+                (iface_name(FILESYSTEM_INTERFACE), fstab_fs),
+            ]),
+        );
+
+        // 4. Unlocked encrypted partition + cleartext filesystem
+        let enc_path = obj_path("/org/freedesktop/UDisks2/block_devices/sdc1");
+        let clear_path = obj_path("/org/freedesktop/UDisks2/block_devices/dm_2d0");
+        let mut enc_block = InterfaceProperties::new();
+        enc_block.insert("HintIgnore".into(), OwnedValue::from(false));
+        enc_block.insert("Drive".into(), owned_path(&drive_path));
+        enc_block.insert("Device".into(), owned_bytes(b"/dev/sdc1\0"));
+        let mut enc_iface = InterfaceProperties::new();
+        enc_iface.insert("CleartextDevice".into(), owned_path(&clear_path));
+        objects.insert(
+            enc_path.clone(),
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), enc_block),
+                (iface_name("org.freedesktop.UDisks2.Encrypted"), enc_iface),
+            ]),
+        );
+
+        let mut clear_block = InterfaceProperties::new();
+        clear_block.insert("HintIgnore".into(), OwnedValue::from(false));
+        clear_block.insert("CryptoBackingDevice".into(), owned_path(&enc_path));
+        clear_block.insert("IdType".into(), OwnedValue::from(Str::from("btrfs")));
+        clear_block.insert("IdLabel".into(), OwnedValue::from(Str::from("Vault")));
+        clear_block.insert("Size".into(), OwnedValue::from(128u64));
+        let mut clear_fs = InterfaceProperties::new();
+        clear_fs.insert(
+            "MountPoints".into(),
+            OwnedValue::try_from(udisks2::zbus::zvariant::Value::from(vec![
+                b"/run/media/alarm/Vault\0".to_vec(),
+            ]))
+            .unwrap(),
+        );
+        objects.insert(
+            clear_path,
+            HashMap::from([
+                (iface_name(BLOCK_INTERFACE), clear_block),
+                (iface_name(FILESYSTEM_INTERFACE), clear_fs),
+            ]),
+        );
+
+        let devices = storage_devices_from_managed_objects(&objects, &test_user());
+        assert_eq!(devices.len(), 3);
+        assert_eq!(devices[0].label, "Data");
+        assert_eq!(
+            devices[0].mount_state,
+            StorageDeviceMountState::Mounted(vec![PathBuf::from("/mnt/data")])
+        );
+
+        assert_eq!(devices[1].label, "MY_USB");
+        assert!(devices[1].is_removable);
+        assert!(devices[1].can_power_off);
+        assert_eq!(devices[1].removal, Some(StorageDeviceRemoval::SafelyRemove));
+        assert_eq!(devices[1].device_path, Some(PathBuf::from("/dev/sdb1")));
+        assert_eq!(devices[1].filesystem_type, "exfat");
+        assert_eq!(devices[1].size_bytes, 64_000_000_000);
+
+        assert_eq!(
+            devices[2].id,
+            StorageDeviceId::UdisksObject(enc_path.to_string())
+        );
+        assert_eq!(devices[2].label, "Vault");
+        assert_eq!(devices[2].filesystem_type, "btrfs");
+        assert!(devices[2].is_removable);
     }
 }
