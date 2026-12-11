@@ -2,16 +2,24 @@ name: Sync Upstream (ARM64)
 
 on:
   schedule:
-    # 每天 UTC 01:00（北京时间 09:00）自动检查上游 nsjsv/Bennu 新版本，
+    # 每天 UTC 01:00（北京时间 09:00）自动检查上游 nsjsv/Bennu 新版本（含 rc 预发布版），
     # 比 arch-arm-repo（UTC 02:00 / 北京时间 10:00）早 1 小时完成同步与发布
     - cron: '0 1 * * *'
   workflow_dispatch:
     inputs:
       target_tag:
-        description: '指定同步的上游版本标签（留空则自动检测最新正式 Release）'
+        description: '指定同步的上游版本标签（留空则自动检测最新 Release，含 rc）'
         required: false
         default: ''
         type: string
+      include_prereleases:
+        description: '是否同步 rc / 预发布版'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
       force_release:
         description: '即使当前上游版本已发布过，也强制创建新的 arm64 修订 Release'
         required: false
@@ -54,6 +62,7 @@ jobs:
           FORK_REPO: ${{ github.repository }}
           ARM64_BRANCH: arm64
           TARGET_TAG: ${{ inputs.target_tag || '' }}
+          INCLUDE_PRERELEASES: ${{ inputs.include_prereleases || 'true' }}
           FORCE_RELEASE: ${{ inputs.force_release || 'false' }}
           OPEN_ISSUE_ON_CONFLICT: 'true'
         run: |
