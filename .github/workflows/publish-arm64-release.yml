@@ -1,0 +1,54 @@
+name: Publish ARM64 Release
+
+on:
+  push:
+    tags:
+      - 'arm64-v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure GitHub Release exists for tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping."
+            exit 0
+          fi
+
+          # arm64-v0.6.2-rc.6-1 -> UPSTREAM_TAG=v0.6.2-rc.6, REV=1
+          BODY="${TAG#arm64-}"
+          REV="${BODY##*-}"
+          UPSTREAM_TAG="${BODY%-*}"
+
+          git fetch --tags origin || true
+          if git rev-parse --verify --quiet "refs/tags/${UPSTREAM_TAG}" >/dev/null; then
+            COMMITS="$(git log --no-merges --oneline "${UPSTREAM_TAG}..HEAD" | sed 's/^/- /')"
+          else
+            COMMITS="$(git log --no-merges --oneline -n 10 HEAD | sed 's/^/- /')"
+          fi
+
+          NOTES="$(printf 'ARM64 (aarch64) 维护分支发布，基于上游 [nsjsv/Bennu %s](https://github.com/nsjsv/Bennu/releases/tag/%s)。\n\n### ARM64 维护与性能补丁（相对上游 %s）\n%s\n' \
+            "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "${COMMITS:-- （无额外提交）}")"
+
+          ARGS=(
+            "$TAG"
+            --title "Bennu ${UPSTREAM_TAG} (ARM64 #${REV})"
+            --notes "$NOTES"
+          )
+          if [[ "$UPSTREAM_TAG" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${ARGS[@]}"
