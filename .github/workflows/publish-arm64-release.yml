@@ -1,54 +1,217 @@
-name: Publish ARM64 Release
+name: Build & Publish Multi-Arch Release (x86_64 + aarch64)
 
 on:
   push:
     tags:
       - 'arm64-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建并上传预编译包的标签（留空则自动选取最新 arm64-v* 标签）'
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 jobs:
-  publish:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      upstream_tag: ${{ steps.meta.outputs.upstream_tag }}
+      semver: ${{ steps.meta.outputs.semver }}
+      rev: ${{ steps.meta.outputs.rev }}
+      deb_version: ${{ steps.meta.outputs.deb_version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - name: Checkout repository
+      - name: Checkout arm64 branch
         uses: actions/checkout@v4
         with:
+          ref: arm64
           fetch-depth: 0
 
-      - name: Ensure GitHub Release exists for tag
+      - name: Resolve tag metadata
+        id: meta
         env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag || '' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists; skipping."
-            exit 0
+          if [ -n "$INPUT_TAG" ]; then
+            TAG_NAME="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            TAG_NAME="$REF_NAME"
+          else
+            TAG_NAME="$(git tag -l 'arm64-v*' --sort=-creatordate | head -n 1)"
           fi
+          [ -n "$TAG_NAME" ] || { echo "No arm64-v* tag found" >&2; exit 1; }
 
           # arm64-v0.6.2-rc.6-1 -> UPSTREAM_TAG=v0.6.2-rc.6, REV=1
-          BODY="${TAG#arm64-}"
+          BODY="${TAG_NAME#arm64-}"
           REV="${BODY##*-}"
           UPSTREAM_TAG="${BODY%-*}"
-
-          git fetch --tags origin || true
-          if git rev-parse --verify --quiet "refs/tags/${UPSTREAM_TAG}" >/dev/null; then
-            COMMITS="$(git log --no-merges --oneline "${UPSTREAM_TAG}..HEAD" | sed 's/^/- /')"
-          else
-            COMMITS="$(git log --no-merges --oneline -n 10 HEAD | sed 's/^/- /')"
-          fi
-
-          NOTES="$(printf 'ARM64 (aarch64) 维护分支发布，基于上游 [nsjsv/Bennu %s](https://github.com/nsjsv/Bennu/releases/tag/%s)。\n\n### ARM64 维护与性能补丁（相对上游 %s）\n%s\n' \
-            "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "${COMMITS:-- （无额外提交）}")"
-
-          ARGS=(
-            "$TAG"
-            --title "Bennu ${UPSTREAM_TAG} (ARM64 #${REV})"
-            --notes "$NOTES"
-          )
+          SEMVER="${UPSTREAM_TAG#v}"
+          DEB_VERSION="${SEMVER/-/\~}"
           if [[ "$UPSTREAM_TAG" == *-* ]]; then
-            ARGS+=(--prerelease)
+            PRERELEASE=true
+          else
+            PRERELEASE=false
           fi
-          gh release create "${ARGS[@]}"
+
+          {
+            echo "tag=${TAG_NAME}"
+            echo "upstream_tag=${UPSTREAM_TAG}"
+            echo "semver=${SEMVER}"
+            echo "rev=${REV}"
+            echo "deb_version=${DEB_VERSION}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            deb_arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl dpkg-dev file pkg-config xz-utils \
+            libacl1-dev libasound2-dev libdav1d-dev libfontconfig1-dev \
+            libglib2.0-dev libjpeg-turbo8-dev libnotify-dev libwayland-dev libxkbcommon-dev
+
+      - name: Ensure stable Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+
+      - name: Build Bennu binaries
+        run: |
+          cargo build --release --locked -p app-ui -p file-search-daemon -p portal-backend -p bennu-confine
+          cargo build --release --locked -p bennu-decoder --features static-libjpeg
+
+      - name: Package .tar.xz and .deb
+        env:
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          DEB_VERSION: ${{ needs.prepare.outputs.deb_version }}
+          REV: ${{ needs.prepare.outputs.rev }}
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist release-assets
+          PKG_DIR="bennu-${TAG_NAME}-linux-${ARCH}"
+          bash packaging/common/install-payload.sh \
+            "dist/${PKG_DIR}" \
+            target/release/app-ui \
+            target/release/bennu-searchd \
+            target/release/bennu-portal \
+            target/release/bennu-decoder \
+            target/release/bennu-confine
+          XZ_OPT="-9 -T0" tar -C dist -cJf "release-assets/${PKG_DIR}.tar.xz" "${PKG_DIR}"
+
+          mkdir -p deb-root/DEBIAN
+          bash packaging/common/install-payload.sh \
+            deb-root \
+            target/release/app-ui \
+            target/release/bennu-searchd \
+            target/release/bennu-portal \
+            target/release/bennu-decoder \
+            target/release/bennu-confine
+          install -Dm644 packaging/deb/bennu-confine.apparmor deb-root/etc/apparmor.d/bennu-confine
+          echo /etc/apparmor.d/bennu-confine > deb-root/DEBIAN/conffiles
+          install -m755 packaging/deb/postinst packaging/deb/postrm deb-root/DEBIAN/
+          cat > deb-root/DEBIAN/control <<CONTROL
+          Package: bennu
+          Version: ${DEB_VERSION}-${REV}
+          Section: utils
+          Priority: optional
+          Architecture: ${DEB_ARCH}
+          Maintainer: wt-5783 <wt-5783@users.noreply.github.com>
+          Depends: libacl1, libasound2t64, libdav1d7, libfontconfig1, libglib2.0-0t64, libnotify-bin, libwayland-client0 (>= 1.20), libxkbcommon-x11-0, libxkbcommon0, xdg-utils
+          Suggests: ffmpeg, ffmpegthumbnailer, git, gvfs-backends, gvfs-fuse, libreoffice, libsecret-tools, 7zip | p7zip-full, poppler-utils, udisks2
+          Description: Linux desktop file manager written in Rust and Iced
+           Multi-column file manager with previews (text, Markdown, archives, PDF,
+           Office, images, audio and video), virtualized large-directory views and an
+           optional indexed search service.
+          CONTROL
+          dpkg-deb --build --root-owner-group deb-root "release-assets/bennu-${TAG_NAME}-linux-${DEB_ARCH}.deb"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bennu-assets-${{ matrix.arch }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bennu-assets-*
+          merge-multiple: true
+          path: dist
+
+      - name: Ensure Release exists and upload multi-arch assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare.outputs.tag }}
+          UPSTREAM_TAG: ${{ needs.prepare.outputs.upstream_tag }}
+          REV: ${{ needs.prepare.outputs.rev }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            if git rev-parse --verify --quiet "refs/tags/${UPSTREAM_TAG}" >/dev/null; then
+              COMMITS="$(git log --no-merges --oneline "${UPSTREAM_TAG}..HEAD" | sed 's/^/- /')"
+            else
+              COMMITS="$(git log --no-merges --oneline -n 10 HEAD | sed 's/^/- /')"
+            fi
+            NOTES="$(printf 'ARM64 / x86_64 维护分支发布，基于上游 [nsjsv/Bennu %s](https://github.com/nsjsv/Bennu/releases/tag/%s)。\n\n### 维护与性能补丁（相对上游 %s）\n%s\n' \
+              "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "${COMMITS:-- （无额外提交）}")"
+            ARGS=(
+              "$TAG_NAME"
+              --title "Bennu ${UPSTREAM_TAG} (ARM64 #${REV})"
+              --notes "$NOTES"
+            )
+            if [ "$PRERELEASE" = "true" ]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "${ARGS[@]}"
+          fi
+
+          cd dist
+          sha256sum bennu-*.tar.xz bennu-*.deb > SHA256SUMS
+          gh release upload "$TAG_NAME" bennu-*.tar.xz bennu-*.deb SHA256SUMS --clobber

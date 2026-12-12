@@ -40,6 +40,8 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      new_tag: ${{ steps.sync.outputs.new_tag }}
     steps:
       - name: Checkout arm64 branch
         uses: actions/checkout@v4
@@ -56,6 +58,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Sync upstream and publish ARM64 release
+        id: sync
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
           UPSTREAM_REPO: nsjsv/Bennu
@@ -66,4 +69,19 @@ jobs:
           FORCE_RELEASE: ${{ inputs.force_release || 'false' }}
           OPEN_ISSUE_ON_CONFLICT: 'true'
         run: |
+          set -euo pipefail
+          BEFORE_TAG="$(git tag -l 'arm64-v*' --sort=-creatordate | head -n 1 || true)"
           bash scripts/sync-upstream.sh
+          AFTER_TAG="$(git tag -l 'arm64-v*' --sort=-creatordate | head -n 1 || true)"
+          if [ -n "$AFTER_TAG" ] && [ "$AFTER_TAG" != "$BEFORE_TAG" ]; then
+            echo "new_tag=${AFTER_TAG}" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-release:
+    needs: sync
+    if: needs.sync.outputs.new_tag != ''
+    uses: ./.github/workflows/publish-arm64-release.yml
+    with:
+      tag: ${{ needs.sync.outputs.new_tag }}
+    permissions:
+      contents: write
