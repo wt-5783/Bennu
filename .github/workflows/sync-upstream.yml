@@ -1,4 +1,4 @@
-name: Sync Upstream (ARM64 & x86_64)
+name: Sync Upstream
 
 on:
   schedule:
@@ -57,7 +57,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Sync upstream and publish multi-arch release
+      - name: Sync upstream and publish release
         id: sync
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
