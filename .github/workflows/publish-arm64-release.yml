@@ -1,4 +1,4 @@
-name: Build & Release (ARM64/x64)
+name: Release
 
 on:
   push:
@@ -199,11 +199,11 @@ jobs:
             else
               COMMITS="$(git log --no-merges --oneline -n 10 HEAD | sed 's/^/- /')"
             fi
-            NOTES="$(printf '**预编译包：ARM64 (aarch64) / x86_64**\n\n基于上游 [nsjsv/Bennu %s](https://github.com/nsjsv/Bennu/releases/tag/%s) 的 Linux 维护版本。\n\n### 维护与性能补丁（相对上游 %s）\n%s\n' \
+            NOTES="$(printf '> 基于 [nsjsv/Bennu %s](https://github.com/nsjsv/Bennu/releases/tag/%s) 的 Linux 维护版本，以 **ARM64 (`aarch64`)** 为主力测试平台，同时提供 **`x86_64`** 预编译包（`.tar.xz` / `.deb`）。\n\n### 维护与性能补丁（相对上游 %s）\n%s\n' \
               "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "${COMMITS:-- （无额外提交）}")"
             ARGS=(
               "$TAG_NAME"
-              --title "Bennu ${UPSTREAM_TAG} (ARM64/x64 #${REV})"
+              --title "Bennu ${UPSTREAM_TAG}-r${REV}"
               --notes "$NOTES"
             )
             if [ "$PRERELEASE" = "true" ]; then
