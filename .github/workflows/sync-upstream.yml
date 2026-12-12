@@ -1,4 +1,4 @@
-name: Sync Upstream (ARM64)
+name: Sync Upstream (ARM64 & x86_64)
 
 on:
   schedule:
@@ -21,7 +21,7 @@ on:
           - 'true'
           - 'false'
       force_release:
-        description: '即使当前上游版本已发布过，也强制创建新的 arm64 修订 Release'
+        description: '即使当前上游版本已发布过，也强制创建新的修订 Release'
         required: false
         default: 'false'
         type: choice
@@ -57,7 +57,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Sync upstream and publish ARM64 release
+      - name: Sync upstream and publish multi-arch release
         id: sync
         env:
           GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
