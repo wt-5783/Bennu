@@ -1,4 +1,4 @@
-name: Sync Upstream
+name: Sync Upstream (ARM64/x64)
 
 on:
   schedule:

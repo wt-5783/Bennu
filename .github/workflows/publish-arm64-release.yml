@@ -1,4 +1,4 @@
-name: Build & Release
+name: Build & Release (ARM64/x64)
 
 on:
   push:
@@ -203,7 +203,7 @@ jobs:
               "$UPSTREAM_TAG" "$UPSTREAM_TAG" "$UPSTREAM_TAG" "${COMMITS:-- （无额外提交）}")"
             ARGS=(
               "$TAG_NAME"
-              --title "Bennu ${UPSTREAM_TAG} (#${REV})"
+              --title "Bennu ${UPSTREAM_TAG} (ARM64/x64 #${REV})"
               --notes "$NOTES"
             )
             if [ "$PRERELEASE" = "true" ]; then

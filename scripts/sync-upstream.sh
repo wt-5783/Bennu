@@ -251,7 +251,7 @@ cd ~/Projects/Bennu
   exit 1
 fi
 
-git tag -a "${NEW_TAG}" -m "Bennu ${TARGET_TAG} (#${NEXT_REV})"
+git tag -a "${NEW_TAG}" -m "Bennu ${TARGET_TAG} (ARM64/x64 #${NEXT_REV})"
 git push origin "refs/tags/${NEW_TAG}"
 
 ARM64_COMMITS="$(git log --no-merges --oneline "${TARGET_TAG}..HEAD" | sed 's/^/- /')"
@@ -266,7 +266,7 @@ if command -v gh >/dev/null 2>&1; then
   RELEASE_ARGS=(
     "${NEW_TAG}"
     -R "$FORK_REPO"
-    --title "Bennu ${TARGET_TAG} (#${NEXT_REV})"
+    --title "Bennu ${TARGET_TAG} (ARM64/x64 #${NEXT_REV})"
     --notes "$RELEASE_NOTES"
   )
   if [ "$IS_PRERELEASE" = "true" ]; then
