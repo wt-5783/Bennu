@@ -83,5 +83,6 @@ jobs:
     uses: ./.github/workflows/publish-arm64-release.yml
     with:
       tag: ${{ needs.sync.outputs.new_tag }}
+      skip_if_published: true
     permissions:
       contents: write
