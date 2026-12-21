@@ -33,6 +33,12 @@ open_or_comment_issue() {
   if [ "$OPEN_ISSUE_ON_CONFLICT" != "true" ] || ! command -v gh >/dev/null 2>&1; then
     return 0
   fi
+  local has_issues
+  has_issues="$(gh repo view "$FORK_REPO" --json hasIssuesEnabled --jq '.hasIssuesEnabled' 2>/dev/null || echo false)"
+  if [ "$has_issues" != "true" ]; then
+    echo "  ℹ️  仓库 ${FORK_REPO} 未开启 Issues，跳过自动提 Issue（${title}）。" >&2
+    return 0
+  fi
   local existing
   existing="$(gh issue list -R "$FORK_REPO" --state open --search "in:title \"${title}\"" --json number --jq '.[0].number // empty' 2>/dev/null || true)"
   if [ -n "$existing" ]; then
