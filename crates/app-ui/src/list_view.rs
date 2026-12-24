@@ -452,11 +452,12 @@ fn list_column_resize_divider(
         .width(Length::Fixed(LIST_COLUMN_RESIZE_DIVIDER_WIDTH))
         .height(Length::Fill);
 
-    mouse_area(divider)
-        .on_press(Message::ListColumnResizeStarted(pane_id, column))
-        .on_release(Message::DragSelectionFinished)
-        .interaction(iced::mouse::Interaction::ResizingHorizontally)
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(divider)
+            .on_press(Message::ListColumnResizeStarted(pane_id, column))
+            .on_release(Message::DragSelectionFinished)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally),
+    )
 }
 
 fn list_message(message: String) -> Element<'static, Message> {

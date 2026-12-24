@@ -280,6 +280,13 @@ impl Widget<Message, Theme, iced::Renderer> for ToolbarStrip<'_> {
         renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
+        if self.editing.is_some() {
+            operation.custom(
+                None,
+                layout.bounds(),
+                &mut bennu_theme::touch::TouchZoneMarker(bennu_theme::touch::TouchRole::DirectDrag),
+            );
+        }
         // 收进「»」的项不在界面上，和事件、绘制一样不让操作找到它们。
         let visible = visible_slots(tree);
         operation.container(None, layout.bounds());

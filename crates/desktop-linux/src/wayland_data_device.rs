@@ -53,7 +53,7 @@ use wayland_client::backend::{Backend, ObjectId};
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{
     wl_compositor::WlCompositor, wl_data_device::WlDataDevice, wl_data_device_manager::DndAction,
-    wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_seat::WlSeat, wl_surface,
+    wl_keyboard::WlKeyboard, wl_pointer::WlPointer, wl_seat::WlSeat, wl_surface, wl_touch::WlTouch,
 };
 use wayland_client::{Connection, Proxy, QueueHandle};
 
@@ -205,6 +205,7 @@ struct SeatObject {
     seat: WlSeat,
     pointer: Option<WlPointer>,
     keyboard: Option<WlKeyboard>,
+    touch: Option<WlTouch>,
     data_device: DataDevice,
     primary_device: Option<PrimarySelectionDevice>,
     latest_serial: Option<u32>,
@@ -226,6 +227,12 @@ impl SeatObject {
             keyboard.release();
         }
     }
+
+    fn release_touch(&mut self) {
+        if let Some(touch) = self.touch.take().filter(|touch| touch.version() >= 3) {
+            touch.release();
+        }
+    }
 }
 
 /// seat 没了、线程退出时把指针、键盘和 seat 交还给服务端：连接是和窗口共用的，丢掉代理只在本进程这头
@@ -235,6 +242,7 @@ impl Drop for SeatObject {
     fn drop(&mut self) {
         self.release_pointer();
         self.release_keyboard();
+        self.release_touch();
         if self.seat.version() >= 5 {
             self.seat.release();
         }
@@ -511,6 +519,7 @@ impl DataDeviceWorker {
             seat: seat.clone(),
             pointer: None,
             keyboard: None,
+            touch: None,
             data_device,
             primary_device,
             latest_serial: None,

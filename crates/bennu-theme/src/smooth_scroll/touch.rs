@@ -229,16 +229,42 @@ pub struct TouchScroll {
     /// 手指按着时最近的移动（时刻、位移），算松手速度。
     recent: VecDeque<(Instant, Vector)>,
     last_advance: Option<Instant>,
+    /// 触屏手势有明确的抬起/丢失事件：拉过边缘停住不松手时不能按 `RELEASE_AFTER` 自动弹回。
+    explicit_release: bool,
 }
 
 impl TouchScroll {
+    /// 手指刚按上屏幕：停下惯性或接住正在弹回的越界，等待明确松手。
+    pub fn grab(&mut self) {
+        self.x.grab();
+        self.y.grab();
+        self.recent.clear();
+        self.explicit_release = true;
+    }
+
+    /// 触屏手指移动了 `delta`（滚动方向）：内容跟着滚，滚不动的拉过边缘，直到明确松手才回弹。
+    pub fn follow_touch(&mut self, delta: Vector, now: Instant, target: &mut impl ScrollTarget) {
+        self.follow_inner(delta, now, target, true);
+    }
+
     /// 手指移动了 `delta`（滚动方向）：内容跟着滚，滚不动的拉过边缘。
     pub fn follow(&mut self, delta: Vector, now: Instant, target: &mut impl ScrollTarget) {
+        self.follow_inner(delta, now, target, false);
+    }
+
+    fn follow_inner(
+        &mut self,
+        delta: Vector,
+        now: Instant,
+        target: &mut impl ScrollTarget,
+        explicit_release: bool,
+    ) {
         if !self.is_held() {
             self.x.grab();
             self.y.grab();
             self.recent.clear();
         }
+        self.explicit_release = explicit_release;
         self.recent.push_back((now, delta));
         while self
             .recent
@@ -254,6 +280,7 @@ impl TouchScroll {
     /// 手指离开：按最后一段的速度滑出去，拉过边缘的弹回。
     pub fn release(&mut self, now: Instant) {
         if !self.is_held() {
+            self.explicit_release = false;
             return;
         }
         let velocity = self.release_velocity(now);
@@ -261,6 +288,7 @@ impl TouchScroll {
         self.y.release(velocity.y);
         self.recent.clear();
         self.last_advance = Some(now);
+        self.explicit_release = false;
     }
 
     /// 最后 [`VELOCITY_WINDOW`] 里手指走的距离除以时间；第一笔是它之前那段时间走的，不算。
@@ -283,6 +311,9 @@ impl TouchScroll {
     /// 推进到 `now`。
     pub fn advance(&mut self, now: Instant, target: &mut impl ScrollTarget) {
         if self.is_held() {
+            if self.explicit_release {
+                return;
+            }
             let idle = self
                 .recent
                 .back()
@@ -323,7 +354,7 @@ impl TouchScroll {
         if let (Some(wait), Some(last)) = (next_pixel, self.last_advance) {
             return Some(window::RedrawRequest::At(last + wait));
         }
-        if self.x.is_stretched() || self.y.is_stretched() {
+        if !self.explicit_release && (self.x.is_stretched() || self.y.is_stretched()) {
             let (last_input, _) = self.recent.back()?;
             return Some(window::RedrawRequest::At(*last_input + RELEASE_AFTER));
         }

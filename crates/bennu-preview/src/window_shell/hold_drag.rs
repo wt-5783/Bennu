@@ -11,7 +11,7 @@
 use iced::advanced::widget::{tree, Operation, Tree};
 use iced::advanced::{layout, mouse, overlay, renderer, Clipboard, Layout, Shell, Widget};
 use iced::time::{Duration, Instant};
-use iced::{window, Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{touch, window, Element, Event, Length, Point, Rectangle, Size, Vector};
 
 /// 按住超过半秒才算长按：正常的点击都比它短。
 const HOLD: Duration = Duration::from_millis(500);
@@ -131,10 +131,13 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for HoldToDrag
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if let (Event::Mouse(mouse::Event::CursorMoved { position }), Some(drag)) =
-            (event, &self.drag)
-        {
-            if tree.state.downcast_mut::<Hold>().moved(*position) {
+        let moved_pos = match event {
+            Event::Mouse(mouse::Event::CursorMoved { position })
+            | Event::Touch(touch::Event::FingerMoved { position, .. }) => Some(*position),
+            _ => None,
+        };
+        if let (Some(position), Some(drag)) = (moved_pos, &self.drag) {
+            if tree.state.downcast_mut::<Hold>().moved(position) {
                 self.content.as_widget_mut().update(
                     &mut tree.children[0],
                     &Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
@@ -176,7 +179,23 @@ impl<Message: Clone> Widget<Message, iced::Theme, iced::Renderer> for HoldToDrag
                     None => Hold::Idle,
                 };
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => *hold = Hold::Idle,
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                let taken = self.drag.is_some() && !captured_before && shell.is_event_captured();
+                *hold = if taken && layout.bounds().contains(*position) {
+                    let since = Instant::now();
+                    shell.request_redraw_at(since + HOLD);
+                    Hold::Pressing {
+                        origin: *position,
+                        since,
+                    }
+                } else {
+                    Hold::Idle
+                };
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                *hold = Hold::Idle
+            }
             Event::Window(window::Event::RedrawRequested(now)) => {
                 if let Some(due) = hold.frame(*now) {
                     shell.request_redraw_at(due);

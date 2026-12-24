@@ -74,6 +74,20 @@ impl super::PreviewEngine {
                 viewport.pointer = Some(at);
                 zoom(viewport, image_preview_zoom_multiplier(delta), Some(at));
             }
+            PreviewImageViewportMessage::Pinched {
+                multiplier,
+                anchor,
+                pan_delta,
+            } => {
+                viewport.pointer = Some(anchor);
+                if viewport.scale > 1.0 {
+                    viewport.offset = iced::Point::new(
+                        viewport.offset.x + pan_delta.x,
+                        viewport.offset.y + pan_delta.y,
+                    );
+                }
+                zoom(viewport, multiplier, Some(anchor));
+            }
             PreviewImageViewportMessage::DoubleClicked(at) => match actual {
                 _ if viewport.is_zoomed() => viewport.reset(),
                 Some(actual) => {

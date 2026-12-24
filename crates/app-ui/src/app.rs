@@ -1261,8 +1261,16 @@ impl FileBrowser {
             shares_position.then(|| self.cursor_position.clone()),
             self.pointer_follow(window),
         );
-        bennu_theme::control_pointer::control_pointer(
+        let touched = bennu_theme::touch::touch_surface(
             tracked,
+            shares_position.then(|| self.cursor_position.clone()),
+            (window == self.main_window).then(|| bennu_theme::touch::TouchNavigation {
+                back: Message::Back,
+                forward: Message::Forward,
+            }),
+        );
+        bennu_theme::control_pointer::control_pointer(
+            touched,
             self.user_config.control_pointer(),
             self.link_pointer.clone(),
         )

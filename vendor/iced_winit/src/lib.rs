@@ -1191,6 +1191,10 @@ async fn run_instance<P>(
                                     &mut messages,
                                 );
 
+                            if window.state.clear_ended_touch_cursor() {
+                                window.request_redraw(window::RedrawRequest::NextFrame);
+                            }
+
                             #[cfg(feature = "unconditional-rendering")]
                             window.request_redraw(
                                 window::RedrawRequest::NextFrame,

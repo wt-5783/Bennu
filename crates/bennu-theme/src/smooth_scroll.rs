@@ -10,7 +10,7 @@ mod inertia;
 mod scroller;
 mod touch;
 
-pub use driver::{smooth_scroll, SmoothScroll};
+pub use driver::{smooth_scroll, SmoothScroll, TouchScrollCommand, TouchScrollSlot};
 pub use inertia::{InertiaStep, MosInertia};
 pub use touch::{Orientation, ScrollTarget, TouchScroll};
 

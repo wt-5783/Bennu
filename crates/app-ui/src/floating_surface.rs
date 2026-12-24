@@ -204,6 +204,8 @@ impl FloatingInputEvent {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => Self::PrimaryPress,
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => Self::SecondaryPress,
             Event::Mouse(_) => Self::OtherMouse,
+            Event::Touch(iced::touch::Event::FingerPressed { .. }) => Self::PrimaryPress,
+            Event::Touch(_) => Self::OtherMouse,
             _ => Self::NonMouse,
         }
     }
@@ -344,6 +346,17 @@ where
         renderer: &Renderer,
         operation: &mut dyn widget::Operation,
     ) {
+        if !self.floating.is_empty()
+            && (self.outside_click_dismissal.is_some()
+                || self.background_input_policy == BackgroundInputPolicy::Blocked)
+        {
+            operation.custom(
+                None,
+                layout.bounds(),
+                &mut bennu_theme::touch::TouchZoneMarker(bennu_theme::touch::TouchRole::DirectDrag),
+            );
+            return;
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);

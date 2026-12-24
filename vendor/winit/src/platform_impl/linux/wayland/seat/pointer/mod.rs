@@ -156,7 +156,15 @@ impl PointerHandler for WinitState {
                 ref kind @ PointerEventKind::Press { button, serial, .. }
                 | ref kind @ PointerEventKind::Release { button, serial, .. } => {
                     // Update the last button serial.
-                    pointer.winit_data().inner.lock().unwrap().latest_button_serial = serial;
+                    let mut pointer_inner = pointer.winit_data().inner.lock().unwrap();
+                    pointer_inner.latest_button_serial = serial;
+                    if matches!(kind, PointerEventKind::Press { .. }) {
+                        window.set_last_interactive_serial(
+                            pointer.winit_data().seat().clone(),
+                            serial,
+                        );
+                    }
+                    drop(pointer_inner);
 
                     let button = wayland_button_to_winit(button);
                     let state = if matches!(kind, PointerEventKind::Press { .. }) {

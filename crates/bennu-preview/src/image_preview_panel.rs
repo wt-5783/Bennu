@@ -155,6 +155,13 @@ where
         .on_scroll(move |delta, at| {
             viewport_message(PreviewImageViewportMessage::Zoomed(delta, at))
         })
+        .on_pinch(move |multiplier, anchor, pan_delta| {
+            viewport_message(PreviewImageViewportMessage::Pinched {
+                multiplier,
+                anchor,
+                pan_delta,
+            })
+        })
         .interaction(iced::mouse::Interaction::Grab);
     if viewport.panning {
         area.on_move(move |position| {

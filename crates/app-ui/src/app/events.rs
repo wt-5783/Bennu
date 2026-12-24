@@ -61,6 +61,9 @@ pub(super) fn global_event_message(
     if matches!(
         &event,
         Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(
+                iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }
+            )
     ) {
         return Some(Message::WindowPointerReleased(status));
     }
@@ -81,6 +84,13 @@ fn pointer_pressed_message(
     status: event::Status,
     window: window::Id,
 ) -> Option<Message> {
+    if matches!(event, Event::Touch(iced::touch::Event::FingerPressed { .. })) {
+        return Some(Message::WindowPointerPressed {
+            window,
+            button: mouse::Button::Left,
+            status,
+        });
+    }
     let Event::Mouse(mouse::Event::ButtonPressed(button)) = event else {
         return None;
     };
@@ -321,6 +331,47 @@ mod tests {
                 status: event::Status::Ignored,
                 ..
             })
+        ));
+    }
+
+    #[test]
+    fn touch_press_and_release_route_window_pointer_boundary_messages() {
+        let window = window::Id::unique();
+        let pos = iced::Point::new(12.0, 24.0);
+        let id = iced::touch::Finger(1);
+
+        let pressed = route_event_with_window(
+            Event::Touch(iced::touch::Event::FingerPressed { id, position: pos }),
+            event::Status::Captured,
+            window,
+        );
+        assert!(matches!(
+            pressed,
+            Some(Message::WindowPointerPressed {
+                window: received_window,
+                button: mouse::Button::Left,
+                status: event::Status::Captured,
+            }) if received_window == window
+        ));
+
+        let lifted = route_event_with_window(
+            Event::Touch(iced::touch::Event::FingerLifted { id, position: pos }),
+            event::Status::Ignored,
+            window,
+        );
+        assert!(matches!(
+            lifted,
+            Some(Message::WindowPointerReleased(event::Status::Ignored))
+        ));
+
+        let lost = route_event_with_window(
+            Event::Touch(iced::touch::Event::FingerLost { id, position: pos }),
+            event::Status::Captured,
+            window,
+        );
+        assert!(matches!(
+            lost,
+            Some(Message::WindowPointerReleased(event::Status::Captured))
         ));
     }
 }

@@ -39,7 +39,8 @@ pub(crate) fn subscription(daemon: &PickerDaemon) -> Subscription<Message> {
             // 左键按下（无论是否被控件捕获）都可能把焦点从地址输入框
             // 移走：text_input 对 bounds 外的点击自行失焦。探查在
             // update 侧按「窗口处于编辑态」过滤，非编辑窗口零开销。
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | iced::Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
                 Some(Message::WindowLeftPressed { window: window_id })
             }
             // 指针移动不在这里转发（每条消息都会重建所有窗口）：各窗口根部的指针记录器静默
@@ -47,7 +48,10 @@ pub(crate) fn subscription(daemon: &PickerDaemon) -> Subscription<Message> {
             iced::Event::Mouse(mouse::Event::CursorLeft) => {
                 Some(Message::PreviewPointerLeft { window: window_id })
             }
-            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | iced::Event::Touch(
+                iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+            ) => {
                 Some(Message::PreviewPointerReleased { window: window_id })
             }
             // 窗口 resize：选择窗刷新网格列数，预览窗跟进 pending resize。

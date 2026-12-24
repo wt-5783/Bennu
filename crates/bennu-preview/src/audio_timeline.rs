@@ -108,6 +108,20 @@ where
         layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(self.height), Size::ZERO))
     }
 
+    fn operate(
+        &mut self,
+        _tree: &mut widget::Tree,
+        layout: Layout<'_>,
+        _renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        operation.custom(
+            None,
+            layout.bounds(),
+            &mut bennu_theme::touch::TouchZoneMarker(bennu_theme::touch::TouchRole::DirectDrag),
+        );
+    }
+
     fn update(
         &mut self,
         tree: &mut widget::Tree,

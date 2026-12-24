@@ -217,6 +217,25 @@ fn the_window_and_the_panel_zoom_on_their_own() {
     assert_eq!(engine.image_viewports.window, window);
 }
 
+#[test]
+fn pinch_zooms_and_pans_around_anchor() {
+    let mut engine = test_engine(WINDOW_SURFACE);
+    screen_sized_photo(&mut engine);
+
+    drop(engine.update_preview_image_viewport(
+        WINDOW_SURFACE,
+        PreviewImageViewportMessage::Pinched {
+            multiplier: 2.0,
+            anchor: iced::Point::new(600.0, 400.0),
+            pan_delta: iced::Vector::new(20.0, -10.0),
+        },
+        PANEL,
+    ));
+    let zoomed = engine.image_viewports.window;
+    assert!((zoomed.scale - 2.0).abs() < 1e-4);
+    assert_ne!(zoomed.offset, iced::Point::ORIGIN);
+}
+
 /// 补像素只跟拿着会话的面：窗口开着时侧边放大到超过屏幕那张也不去要原图（块、SVG 细节
 /// 只有一份视口几何，跟着窗口）；窗口自己放大照常要。
 #[test]

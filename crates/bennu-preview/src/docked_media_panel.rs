@@ -256,11 +256,13 @@ where
         .on_press(Message::from(transport.toggle));
     let volume = row![
         themed_icon(IconSymbol::Volume2, IconTone::Normal, SMALL_ICON_EDGE),
-        slider(0.0..=1.0, transport.volume, |value: f32| {
-            Message::from(PreviewMessage::MediaVolumeChanged(value))
-        })
-        .step(AUDIO_VOLUME_SLIDER_STEP)
-        .width(Length::Fill),
+        bennu_theme::touch::direct_touch(
+            slider(0.0..=1.0, transport.volume, |value: f32| {
+                Message::from(PreviewMessage::MediaVolumeChanged(value))
+            })
+            .step(AUDIO_VOLUME_SLIDER_STEP)
+            .width(Length::Fill),
+        ),
     ]
     .spacing(6)
     .align_y(Alignment::Center);

@@ -4,7 +4,7 @@ use crate::core::{mouse, theme, window};
 use crate::graphics::Viewport;
 use crate::program::{self, Program};
 
-use winit::event::{Touch, WindowEvent};
+use winit::event::{Touch, TouchPhase, WindowEvent};
 use winit::window::Window;
 
 use std::fmt::{Debug, Formatter};
@@ -19,6 +19,8 @@ where
     viewport: Viewport,
     surface_version: u64,
     cursor_position: Option<winit::dpi::PhysicalPosition<f64>>,
+    active_touches: Vec<u64>,
+    cursor_from_touch: bool,
     modifiers: winit::keyboard::ModifiersState,
     theme: Option<P::Theme>,
     theme_mode: theme::Mode,
@@ -75,6 +77,8 @@ where
             viewport,
             surface_version: 0,
             cursor_position: None,
+            active_touches: Vec::new(),
+            cursor_from_touch: false,
             modifiers: winit::keyboard::ModifiersState::default(),
             theme,
             theme_mode,
@@ -113,6 +117,18 @@ where
             })
             .map(mouse::Cursor::Available)
             .unwrap_or(mouse::Cursor::Unavailable)
+    }
+
+    pub fn clear_ended_touch_cursor(&mut self) -> bool {
+        if self.cursor_from_touch
+            && self.active_touches.is_empty()
+            && self.cursor_position.is_some()
+        {
+            self.cursor_position = None;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn modifiers(&self) -> winit::keyboard::ModifiersState {
@@ -163,14 +179,46 @@ where
                 );
                 self.surface_version += 1;
             }
-            WindowEvent::CursorMoved { position, .. }
-            | WindowEvent::Touch(Touch {
-                location: position, ..
-            }) => {
+            WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_position = Some(*position);
+                self.cursor_from_touch = false;
+            }
+            WindowEvent::Touch(Touch {
+                id,
+                location,
+                phase,
+                ..
+            }) => {
+                match phase {
+                    TouchPhase::Started => {
+                        if !self.active_touches.contains(id) {
+                            self.active_touches.push(*id);
+                        }
+                        if self.active_touches.first() == Some(id) {
+                            self.cursor_position = Some(*location);
+                        }
+                    }
+                    TouchPhase::Moved => {
+                        if self.active_touches.first() == Some(id)
+                            || self.active_touches.is_empty()
+                        {
+                            self.cursor_position = Some(*location);
+                        }
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        if self.active_touches.first() == Some(id)
+                            || self.active_touches.len() <= 1
+                        {
+                            self.cursor_position = Some(*location);
+                        }
+                        self.active_touches.retain(|active_id| active_id != id);
+                    }
+                }
+                self.cursor_from_touch = true;
             }
             WindowEvent::CursorLeft { .. } => {
                 self.cursor_position = None;
+                self.cursor_from_touch = false;
             }
             WindowEvent::ModifiersChanged(new_modifiers) => {
                 self.modifiers = new_modifiers.state();

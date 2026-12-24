@@ -308,23 +308,24 @@ fn add_tab_button() -> Element<'static, Message> {
 
 /// 分隔线 + 拖拽热区:1px 可见横线,整个 6px 区域可按住拖动调高。
 fn resize_handle() -> Element<'static, Message> {
-    mouse_area(
-        iced::widget::column![
-            container(space::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fixed(DIVIDER_LINE_HEIGHT))
-                .style(divider_line_style),
-            container(space::Space::new())
-                .width(Length::Fill)
-                .height(Length::Fixed(DRAG_HANDLE_HEIGHT - DIVIDER_LINE_HEIGHT),),
-        ]
-        .width(Length::Fill),
+    bennu_theme::touch::direct_touch(
+        mouse_area(
+            iced::widget::column![
+                container(space::Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(DIVIDER_LINE_HEIGHT))
+                    .style(divider_line_style),
+                container(space::Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(DRAG_HANDLE_HEIGHT - DIVIDER_LINE_HEIGHT),),
+            ]
+            .width(Length::Fill),
+        )
+        .on_press(Message::TerminalPanel(
+            TerminalPanelMessage::PanelResizeDragStarted,
+        ))
+        .interaction(Interaction::ResizingVertically),
     )
-    .on_press(Message::TerminalPanel(
-        TerminalPanelMessage::PanelResizeDragStarted,
-    ))
-    .interaction(Interaction::ResizingVertically)
-    .into()
 }
 
 fn divider_line_style(theme: &Theme) -> iced::widget::container::Style {

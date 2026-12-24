@@ -472,8 +472,9 @@ fn resize_handle() -> Element<'static, SessionMessage> {
     let handle = container(Space::new().width(Length::Fixed(SIDEBAR_RESIZE_HANDLE_WIDTH)))
         .width(Length::Fixed(SIDEBAR_RESIZE_HANDLE_WIDTH))
         .height(Length::Fill);
-    mouse_area(handle)
-        .on_press(SessionMessage::SidebarResizeStarted)
-        .interaction(iced::mouse::Interaction::ResizingHorizontally)
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(handle)
+            .on_press(SessionMessage::SidebarResizeStarted)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally),
+    )
 }

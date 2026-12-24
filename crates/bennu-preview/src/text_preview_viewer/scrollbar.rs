@@ -163,6 +163,17 @@ fn track_bounds(
     }
 }
 
+pub(super) fn active_track_bounds(
+    state: &TextPreviewViewerState,
+    document: &TextPreviewDocument,
+    bounds: Rectangle,
+) -> [Option<Rectangle>; 2] {
+    [
+        track_bounds(state, document, bounds, Axis::Vertical),
+        track_bounds(state, document, bounds, Axis::Horizontal),
+    ]
+}
+
 fn track_at(
     state: &TextPreviewViewerState,
     document: &TextPreviewDocument,

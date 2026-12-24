@@ -151,6 +151,10 @@ pub struct WindowState {
     /// The value is the serial of the event triggered moved.
     has_pending_move: Option<u32>,
 
+    /// Most recent interactive input serial (pointer press or touch down) for
+    /// compositor-driven window move/resize/menu requests.
+    last_interactive_serial: Option<(WlSeat, u32)>,
+
     /// The underlying SCTK window.
     pub window: Window,
 
@@ -198,6 +202,7 @@ impl WindowState {
             frame_callback_state: FrameCallbackState::None,
             seat_focus: Default::default(),
             has_pending_move: None,
+            last_interactive_serial: None,
             ime_allowed: false,
             ime_purpose: ImePurpose::Normal,
             last_configure: None,
@@ -232,6 +237,11 @@ impl WindowState {
             let data = pointer.pointer().winit_data();
             callback(pointer.as_ref(), data);
         })
+    }
+
+    /// Record the most recent interactive input serial (pointer press or touch down).
+    pub fn set_last_interactive_serial(&mut self, seat: WlSeat, serial: u32) {
+        self.last_interactive_serial = Some((seat, serial));
     }
 
     /// Get the current state of the frame callback.
@@ -432,12 +442,15 @@ impl WindowState {
     pub fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), ExternalError> {
         let xdg_toplevel = self.window.xdg_toplevel();
 
-        // TODO(kchibisov) handle touch serials.
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            let seat = data.seat();
-            xdg_toplevel.resize(seat, serial, direction.into());
-        });
+        if let Some((seat, serial)) = self.last_interactive_serial.as_ref() {
+            xdg_toplevel.resize(seat, *serial, direction.into());
+        } else {
+            self.apply_on_pointer(|_, data| {
+                let serial = data.latest_button_serial();
+                let seat = data.seat();
+                xdg_toplevel.resize(seat, serial, direction.into());
+            });
+        }
 
         Ok(())
     }
@@ -445,12 +458,16 @@ impl WindowState {
     /// Start the window drag.
     pub fn drag_window(&self) -> Result<(), ExternalError> {
         let xdg_toplevel = self.window.xdg_toplevel();
-        // TODO(kchibisov) handle touch serials.
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            let seat = data.seat();
-            xdg_toplevel._move(seat, serial);
-        });
+
+        if let Some((seat, serial)) = self.last_interactive_serial.as_ref() {
+            xdg_toplevel._move(seat, *serial);
+        } else {
+            self.apply_on_pointer(|_, data| {
+                let serial = data.latest_button_serial();
+                let seat = data.seat();
+                xdg_toplevel._move(seat, serial);
+            });
+        }
 
         Ok(())
     }
@@ -932,12 +949,15 @@ impl WindowState {
     }
 
     pub fn show_window_menu(&self, position: LogicalPosition<u32>) {
-        // TODO(kchibisov) handle touch serials.
-        self.apply_on_pointer(|_, data| {
-            let serial = data.latest_button_serial();
-            let seat = data.seat();
-            self.window.show_window_menu(seat, serial, position.into());
-        });
+        if let Some((seat, serial)) = self.last_interactive_serial.as_ref() {
+            self.window.show_window_menu(seat, *serial, position.into());
+        } else {
+            self.apply_on_pointer(|_, data| {
+                let serial = data.latest_button_serial();
+                let seat = data.seat();
+                self.window.show_window_menu(seat, serial, position.into());
+            });
+        }
     }
 
     /// Set the position of the cursor.

@@ -216,8 +216,12 @@ impl Widget<Message, iced::Theme, iced::Renderer> for GroupingRailScrubber<'_> {
         // 事件屏障:栏内指针事件在此截停,条目 hover/选中/框选/右键全部
         // 失效;滚轮刻意放行,悬停索引栏时内容区照常滚动。
         let blocks_pass_through = cursor.is_over(bounds)
-            && matches!(event, Event::Mouse(mouse_event)
-                if !matches!(mouse_event, mouse::Event::WheelScrolled { .. }));
+            && matches!(
+                event,
+                Event::Mouse(mouse_event)
+                    if !matches!(mouse_event, mouse::Event::WheelScrolled { .. })
+            )
+            || (cursor.is_over(bounds) && matches!(event, Event::Touch(_)));
         if blocks_pass_through {
             shell.capture_event();
         }
@@ -268,6 +272,11 @@ impl Widget<Message, iced::Theme, iced::Renderer> for GroupingRailScrubber<'_> {
         renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
+        operation.custom(
+            None,
+            layout.bounds(),
+            &mut bennu_theme::touch::TouchZoneMarker(bennu_theme::touch::TouchRole::DirectDrag),
+        );
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);

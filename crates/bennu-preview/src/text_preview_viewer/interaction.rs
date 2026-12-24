@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use bennu_localization::tr;
 use bennu_theme::smooth_scroll::{
-    is_gesture_end, wheel_delta_for_axis, SmoothScrollAxis, WheelScrollMode,
+    is_gesture_end, wheel_delta_for_axis, SmoothScrollAxis, TouchScrollCommand, WheelScrollMode,
 };
 use bennu_theme::styles::{context_menu_item_button_style, context_menu_style, muted_text_color};
 use bennu_theme::typography::BODY_SIZE;
@@ -93,6 +93,34 @@ pub(super) fn handle_event(
 ) -> EventOutcome {
     if let Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) = event {
         state.modifiers = *modifiers;
+    }
+    if let Some(command) = state.touch_slot.pending.take() {
+        match command {
+            TouchScrollCommand::Grab => {
+                state.inertia.stop();
+                state.touch.grab();
+            }
+            TouchScrollCommand::Follow { delta, at } => {
+                state.inertia.stop();
+                let mut touch = std::mem::take(&mut state.touch);
+                touch.follow_touch(delta, at, &mut TouchTarget { state, document });
+                state.touch = touch;
+            }
+            TouchScrollCommand::Release { at } => {
+                if state.touch.is_held() {
+                    state.touch.release(at);
+                }
+            }
+        }
+        return EventOutcome {
+            captured: true,
+            redraw: Some(
+                state
+                    .touch
+                    .next_redraw()
+                    .unwrap_or(window::RedrawRequest::NextFrame),
+            ),
+        };
     }
     if let Event::Window(window::Event::RedrawRequested(now)) = event {
         return tick(state, document, *now);

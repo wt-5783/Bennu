@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use iced::advanced::widget::operation::scrollable::Scrollable;
 use iced::advanced::widget::{tree, Operation, Tree};
 use iced::advanced::{layout, overlay, renderer, widget, Clipboard, Layout, Shell, Widget};
-use iced::{keyboard, mouse, window, Element, Event, Length, Rectangle, Size, Vector};
+use iced::{keyboard, mouse, touch, window, Element, Event, Length, Rectangle, Size, Vector};
 
 /// 位置这么久没变就算停下：比惯性尾巴两次重画的最长间隔（100 ms）长。
 const SETTLE: Duration = Duration::from_millis(150);
@@ -147,6 +147,9 @@ fn is_input(event: &Event) -> bool {
         event,
         Event::Keyboard(keyboard::Event::KeyPressed { .. })
             | Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::ButtonReleased(_))
+            | Event::Touch(
+                touch::Event::FingerPressed { .. } | touch::Event::FingerLifted { .. }
+            )
     )
 }
 

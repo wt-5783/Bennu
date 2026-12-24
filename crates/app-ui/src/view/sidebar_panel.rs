@@ -220,11 +220,12 @@ fn sidebar_resize_handle() -> Element<'static, Message> {
         .width(Length::Fixed(SIDEBAR_RESIZE_HANDLE_WIDTH))
         .height(Length::Fill);
 
-    mouse_area(handle)
-        .on_press(Message::SidebarResizeStarted)
-        .on_release(Message::DragSelectionFinished)
-        .interaction(iced::mouse::Interaction::ResizingHorizontally)
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(handle)
+            .on_press(Message::SidebarResizeStarted)
+            .on_release(Message::DragSelectionFinished)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally),
+    )
 }
 
 fn sidebar_location_item<'a>(

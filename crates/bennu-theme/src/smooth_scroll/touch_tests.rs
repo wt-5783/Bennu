@@ -261,3 +261,56 @@ fn a_slow_coast_waits_for_the_next_whole_pixel() {
     };
     assert!(at - last > Duration::from_millis(30), "{:?}", at - last);
 }
+
+#[test]
+fn grab_stops_coasting_and_catches_settling_bounce() {
+    let start = Instant::now();
+    let mut touch = TouchScroll::default();
+    let mut scroller = Scroller::new(100.0);
+    let last = swipe(&mut touch, &mut scroller, start, 10.0, 8);
+    touch.release(last);
+    assert!(touch.is_coasting());
+
+    touch.grab();
+    assert!(!touch.is_coasting());
+    assert!(touch.is_held());
+    assert_eq!(touch.next_redraw(), None);
+    touch.release(last + Duration::from_millis(16));
+    assert_eq!(touch.next_redraw(), None);
+
+    let mut top_scroller = Scroller::new(0.0);
+    let last = swipe(&mut touch, &mut top_scroller, start, -40.0, 5);
+    touch.release(last);
+    touch.advance(last + Duration::from_millis(40), &mut top_scroller);
+    let caught = touch.displacement().y;
+    assert!(caught < 0.0);
+    touch.grab();
+    assert!(touch.is_held());
+    assert_eq!(touch.next_redraw(), None);
+    assert!((touch.displacement().y - caught).abs() <= 1.0);
+}
+
+#[test]
+fn follow_touch_holds_stretch_until_explicit_release() {
+    let start = Instant::now();
+    let mut touch = TouchScroll::default();
+    let mut scroller = Scroller::new(0.0);
+    touch.follow_touch(down(-80.0), start, &mut scroller);
+    assert!(touch.displacement().y < 0.0);
+    assert_eq!(touch.next_redraw(), None);
+
+    touch.advance(start + RELEASE_AFTER * 4, &mut scroller);
+    assert!(touch.is_held());
+    assert!(touch.displacement().y < 0.0);
+
+    let release_at = start + RELEASE_AFTER * 4;
+    touch.release(release_at);
+    assert!(!touch.is_held());
+    run(
+        &mut touch,
+        &mut scroller,
+        release_at,
+        Duration::from_millis(16),
+    );
+    assert_eq!(touch.displacement(), Vector::ZERO);
+}

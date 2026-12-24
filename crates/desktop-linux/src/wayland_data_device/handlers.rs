@@ -20,8 +20,9 @@ use smithay_client_toolkit::shm::{Shm, ShmHandler};
 use wayland_client::protocol::{
     wl_compositor::WlCompositor, wl_data_device::WlDataDevice, wl_data_device_manager::DndAction,
     wl_data_source::WlDataSource, wl_pointer::WlPointer, wl_seat::WlSeat, wl_surface,
+    wl_touch::{self, WlTouch},
 };
-use wayland_client::{Connection, QueueHandle};
+use wayland_client::{Connection, Dispatch, QueueHandle};
 use wayland_protocols::wp::primary_selection::zv1::client::{
     zwp_primary_selection_device_v1::ZwpPrimarySelectionDeviceV1,
     zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1,
@@ -58,6 +59,9 @@ impl SeatHandler for DataDeviceWorker {
             Capability::Keyboard if seat_object.keyboard.is_none() => {
                 seat_object.keyboard = Some(seat.get_keyboard(qh, seat.clone()));
             }
+            Capability::Touch if seat_object.touch.is_none() => {
+                seat_object.touch = Some(seat.get_touch(qh, seat.clone()));
+            }
             _ => {}
         }
     }
@@ -80,6 +84,7 @@ impl SeatHandler for DataDeviceWorker {
         match capability {
             Capability::Pointer => seat_object.release_pointer(),
             Capability::Keyboard => seat_object.release_keyboard(),
+            Capability::Touch => seat_object.release_touch(),
             _ => {}
         }
     }
@@ -420,6 +425,21 @@ impl ProvidesRegistryState for DataDeviceWorker {
     }
 
     registry_handlers![smithay_client_toolkit::seat::SeatState];
+}
+
+impl Dispatch<WlTouch, WlSeat> for DataDeviceWorker {
+    fn event(
+        worker: &mut Self,
+        _: &WlTouch,
+        event: wl_touch::Event,
+        seat: &WlSeat,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_touch::Event::Down { serial, .. } = event {
+            worker.note_input(seat, serial);
+        }
+    }
 }
 
 wayland_client::delegate_noop!(DataDeviceWorker: WlCompositor);

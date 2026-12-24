@@ -11,6 +11,7 @@ enum Note {
     Released,
     DoubleClicked(Point),
     Scrolled(Point),
+    Pinched(f32, Point, Vector),
     Left,
 }
 
@@ -28,6 +29,7 @@ impl Harness {
             .on_release(Note::Released)
             .on_double_click(Note::DoubleClicked)
             .on_scroll(|_, at| Note::Scrolled(at))
+            .on_pinch(|m, anchor, delta| Note::Pinched(m, anchor, delta))
             .on_exit(Note::Left);
         let area = if dragging {
             area.on_move(Note::Moved)
@@ -160,5 +162,81 @@ fn a_second_press_in_place_is_a_double_click() {
             Note::Pressed(Point::new(30.0, 30.0)),
             Note::DoubleClicked(Point::new(30.0, 30.0))
         ]
+    );
+}
+
+#[test]
+fn touch_pinch_and_double_tap_work_in_pointer_area() {
+    let mut area = Harness::new(true);
+    let p1 = Point::new(50.0, 60.0);
+    let p2 = Point::new(90.0, 60.0);
+    assert_eq!(
+        area.send(
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(1),
+                position: p1,
+            }),
+            p1,
+        ),
+        vec![Note::Pressed(Point::new(30.0, 30.0))]
+    );
+    assert_eq!(
+        area.send(
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(2),
+                position: p2,
+            }),
+            p2,
+        ),
+        vec![Note::Released]
+    );
+    let _ = area.send(
+        Event::Touch(iced::touch::Event::FingerMoved {
+            id: iced::touch::Finger(2),
+            position: Point::new(130.0, 60.0),
+        }),
+        Point::new(130.0, 60.0),
+    );
+    let notes = area.next_frame(Point::new(130.0, 60.0));
+    assert!(matches!(notes.as_slice(), [Note::Pinched(m, _, _)] if *m > 1.5));
+
+    // 抬起两指，再快速轻点两下触发双击。
+    let _ = area.send(
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(2),
+            position: Point::new(130.0, 60.0),
+        }),
+        Point::new(130.0, 60.0),
+    );
+    let _ = area.send(
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(1),
+            position: p1,
+        }),
+        p1,
+    );
+    let _ = area.send(
+        Event::Touch(iced::touch::Event::FingerPressed {
+            id: iced::touch::Finger(3),
+            position: p1,
+        }),
+        p1,
+    );
+    let _ = area.send(
+        Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(3),
+            position: p1,
+        }),
+        p1,
+    );
+    assert_eq!(
+        area.send(
+            Event::Touch(iced::touch::Event::FingerPressed {
+                id: iced::touch::Finger(4),
+                position: p1,
+            }),
+            p1,
+        ),
+        vec![Note::DoubleClicked(Point::new(30.0, 30.0))]
     );
 }

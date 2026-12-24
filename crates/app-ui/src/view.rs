@@ -784,14 +784,15 @@ fn split_resize_divider(axis: SplitAxis) -> Element<'static, Message> {
             .height(Length::Fixed(crate::model::SPLIT_DIVIDER_WIDTH))
             .into(),
     };
-    mouse_area(divider)
-        .on_press(Message::SplitResizeStarted)
-        .on_release(Message::DragSelectionFinished)
-        .interaction(match axis {
-            SplitAxis::Horizontal => iced::mouse::Interaction::ResizingHorizontally,
-            SplitAxis::Vertical => iced::mouse::Interaction::ResizingVertically,
-        })
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(divider)
+            .on_press(Message::SplitResizeStarted)
+            .on_release(Message::DragSelectionFinished)
+            .interaction(match axis {
+                SplitAxis::Horizontal => iced::mouse::Interaction::ResizingHorizontally,
+                SplitAxis::Vertical => iced::mouse::Interaction::ResizingVertically,
+            }),
+    )
 }
 
 fn pane_view(browser: &FileBrowser, pane_id: BrowserPaneId) -> Element<'_, Message> {

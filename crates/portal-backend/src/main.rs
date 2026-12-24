@@ -281,9 +281,20 @@ fn view_picker(daemon: &PickerDaemon, window_id: window::Id) -> Element<'_, Mess
         // 拾取窗之外的未知窗口安全空白。
         return iced::widget::text("").into();
     };
-    let tracked = track_pointer(content, Some(position), pointer_follow(daemon, window_id));
+    let navigation = (!daemon.preview.is_preview_window(window_id)).then(|| {
+        bennu_theme::touch::TouchNavigation {
+            back: Message::Session(window_id, SessionMessage::NavigateBack),
+            forward: Message::Session(window_id, SessionMessage::NavigateForward),
+        }
+    });
+    let tracked = track_pointer(
+        content,
+        Some(position.clone()),
+        pointer_follow(daemon, window_id),
+    );
+    let touched = bennu_theme::touch::touch_surface(tracked, Some(position), navigation);
     // 选择窗和预览窗里没有链接部件，不需要跨帧共用的链接信号。
-    control_pointer(tracked, daemon.look.control_pointer, LinkPointer::default())
+    control_pointer(touched, daemon.look.control_pointer, LinkPointer::default())
 }
 
 /// 这个窗口的指针移动怎样作为消息进来。每条消息都会重建所有窗口，所以只在跟着指针走时才要：

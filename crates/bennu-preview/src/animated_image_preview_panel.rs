@@ -127,13 +127,15 @@ where
         .as_secs_f32()
         .max(AUDIO_PROGRESS_SLIDER_STEP_SECONDS);
     let position_seconds = position.as_secs_f32().min(duration_seconds);
-    let progress_slider = slider(0.0..=duration_seconds, position_seconds, |value: f32| {
-        Message::from(PreviewMessage::AnimatedImageSeekRequested(value))
-    })
-    .step(AUDIO_PROGRESS_SLIDER_STEP_SECONDS)
-    .on_release(Message::from(PreviewMessage::AnimatedImageSeekCommitted))
-    .width(Length::Fixed(width))
-    .style(move |theme, status| faded_media_slider_style(theme, status, opacity));
+    let progress_slider = bennu_theme::touch::direct_touch(
+        slider(0.0..=duration_seconds, position_seconds, |value: f32| {
+            Message::from(PreviewMessage::AnimatedImageSeekRequested(value))
+        })
+        .step(AUDIO_PROGRESS_SLIDER_STEP_SECONDS)
+        .on_release(Message::from(PreviewMessage::AnimatedImageSeekCommitted))
+        .width(Length::Fixed(width))
+        .style(move |theme, status| faded_media_slider_style(theme, status, opacity)),
+    );
     let position_text = readable_text(animated_image_position_text(position, duration))
         .style(move |theme| faded_media_text_style(theme, opacity));
     let controls = column![position_text, progress_slider]

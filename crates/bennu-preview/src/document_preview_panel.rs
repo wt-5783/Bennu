@@ -187,6 +187,24 @@ where
     if bottom_spacer > 0.0 {
         pages = pages.push(Space::new().height(Length::Fixed(bottom_spacer)));
     }
+    let mut scroll = scroll;
+    scroll.smooth_scroll = scroll.smooth_scroll.on_ctrl_wheel_maybe(|delta| {
+        let y = match delta {
+            iced::mouse::ScrollDelta::Lines { y, .. }
+            | iced::mouse::ScrollDelta::Pixels { y, .. } => y,
+        };
+        if y > 0.0 {
+            Some(Message::from(PreviewMessage::DocumentPreview(
+                DocumentPreviewMessage::Zoomed(DocumentZoom::In),
+            )))
+        } else if y < 0.0 {
+            Some(Message::from(PreviewMessage::DocumentPreview(
+                DocumentPreviewMessage::Zoomed(DocumentZoom::Out),
+            )))
+        } else {
+            None
+        }
+    });
     scroll.scrollable(pages.into(), |scroller| {
         enhanced_scrollbar_both(
             scroller

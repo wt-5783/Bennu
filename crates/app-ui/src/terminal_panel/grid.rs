@@ -15,7 +15,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::mouse::{self, Interaction, ScrollDelta};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::text::{self, LineHeight, Shaping, Wrapping};
-use iced::advanced::widget::{tree, Tree, Widget};
+use iced::advanced::widget::{tree, Operation, Tree, Widget};
 use iced::advanced::Shell;
 use iced::keyboard::Modifiers;
 use iced::{
@@ -36,6 +36,9 @@ use super::view::{cell_width, CELL_HEIGHT, FONT_SIZE};
 use super::TerminalPanelMessage;
 use crate::model::Message;
 use bennu_theme::control_pointer::LinkPointer;
+use bennu_theme::smooth_scroll::{
+    Orientation, ScrollTarget, SmoothScrollAxis, TouchScroll, TouchScrollCommand, TouchScrollSlot,
+};
 
 /// 下划线、删除线的粗细；光标竖线、下划线形状的粗细。
 const STROKE_WIDTH: f32 = 1.0;
@@ -77,6 +80,8 @@ struct GridState {
     last_reported_cell: Option<(usize, usize)>,
     /// 触摸板一次滚不满一行时攒着。
     wheel_lines: f32,
+    touch_slot: TouchScrollSlot,
+    touch_scroll: TouchScroll,
     preedit: Option<input_method::Preedit>,
     /// 按着 Ctrl 时指针下的链接：画下划线，点了打开。
     ctrl_link: Option<(TerminalLink, ScreenSpan)>,
@@ -105,6 +110,23 @@ where
         limits: &layout::Limits,
     ) -> layout::Node {
         layout::atomic(limits, Length::Fill, Length::Fill)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        let state = tree.state.downcast_mut::<GridState>();
+        state.touch_slot.axis = SmoothScrollAxis::Vertical;
+        state.touch_slot.standalone = true;
+        state.touch_slot.can_scroll_x = false;
+        state.touch_slot.can_scroll_y = true;
+        state.touch_slot.is_animating =
+            state.touch_scroll.is_coasting() || state.touch_scroll.next_redraw().is_some();
+        operation.custom(None, layout.bounds(), &mut state.touch_slot);
     }
 
     fn draw(
@@ -153,6 +175,35 @@ where
     ) {
         let state = tree.state.downcast_mut::<GridState>();
         let bounds = layout.bounds();
+        if let Some(command) = state.touch_slot.pending.take() {
+            let anchor = bounds.center();
+            match command {
+                TouchScrollCommand::Grab => state.touch_scroll.grab(),
+                TouchScrollCommand::Follow { delta, at } => {
+                    let mut touch = std::mem::take(&mut state.touch_scroll);
+                    let mut target = TerminalTouchTarget {
+                        grid: self,
+                        state,
+                        anchor,
+                        bounds,
+                        shell,
+                    };
+                    touch.follow_touch(delta, at, &mut target);
+                    state.touch_scroll = touch;
+                }
+                TouchScrollCommand::Release { at } => {
+                    if state.touch_scroll.is_held() {
+                        state.touch_scroll.release(at);
+                    }
+                }
+            }
+            shell.request_redraw();
+            if let Some(next) = state.touch_scroll.next_redraw() {
+                shell.request_redraw_at(next);
+            }
+            shell.capture_event();
+            return;
+        }
         match event {
             Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
@@ -164,22 +215,39 @@ where
             Event::InputMethod(ime_event) if self.focused => {
                 self.input_method_event(state, ime_event, shell);
             }
-            Event::Window(iced::window::Event::RedrawRequested(_)) if self.focused => {
-                let term = self.session.emulator.lock();
-                let point = term.grid().cursor.point;
-                let line = point.line.0 + term.grid().display_offset() as i32;
-                let cursor_area = Rectangle::new(
-                    Point::new(
-                        bounds.x + point.column.0 as f32 * cell_width(),
-                        bounds.y + line.max(0) as f32 * CELL_HEIGHT,
-                    ),
-                    Size::new(cell_width(), CELL_HEIGHT),
-                );
-                shell.request_input_method(&InputMethod::Enabled {
-                    cursor: cursor_area,
-                    purpose: input_method::Purpose::Terminal,
-                    preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
-                });
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                if state.touch_scroll.next_redraw().is_some() {
+                    let mut touch = std::mem::take(&mut state.touch_scroll);
+                    let mut target = TerminalTouchTarget {
+                        grid: self,
+                        state,
+                        anchor: bounds.center(),
+                        bounds,
+                        shell,
+                    };
+                    touch.advance(*now, &mut target);
+                    state.touch_scroll = touch;
+                    if let Some(next) = state.touch_scroll.next_redraw() {
+                        shell.request_redraw_at(next);
+                    }
+                }
+                if self.focused {
+                    let term = self.session.emulator.lock();
+                    let point = term.grid().cursor.point;
+                    let line = point.line.0 + term.grid().display_offset() as i32;
+                    let cursor_area = Rectangle::new(
+                        Point::new(
+                            bounds.x + point.column.0 as f32 * cell_width(),
+                            bounds.y + line.max(0) as f32 * CELL_HEIGHT,
+                        ),
+                        Size::new(cell_width(), CELL_HEIGHT),
+                    );
+                    shell.request_input_method(&InputMethod::Enabled {
+                        cursor: cursor_area,
+                        purpose: input_method::Purpose::Terminal,
+                        preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
+                    });
+                }
             }
             _ => {}
         }
@@ -328,27 +396,40 @@ impl TerminalGrid<'_> {
                     return;
                 }
                 state.wheel_lines -= lines as f32;
-                if reporting {
-                    let cell = self.cell_at(position, bounds);
-                    let action = if lines > 0 {
-                        MouseAction::WheelUp
-                    } else {
-                        MouseAction::WheelDown
-                    };
-                    for _ in 0..lines.unsigned_abs() {
-                        self.report(action, cell, state.modifiers, mode);
-                    }
-                } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
-                    && !state.modifiers.shift()
-                {
-                    // less、man 这类全屏程序：滚轮滚的是内容，不是回看。
-                    self.session.write_input(&wheel_as_arrows(lines));
-                } else {
-                    self.session.emulator.scroll(Scroll::Delta(lines));
-                    shell.request_redraw();
-                }
+                self.scroll_lines(state, lines, position, bounds, shell);
             }
             _ => {}
+        }
+    }
+
+    fn scroll_lines(
+        &self,
+        state: &GridState,
+        lines: i32,
+        anchor: Point,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let mode = self.session.emulator.mode();
+        let reporting = mode.intersects(TermMode::MOUSE_MODE) && !state.modifiers.shift();
+        if reporting {
+            let cell = self.cell_at(anchor, bounds);
+            let action = if lines > 0 {
+                MouseAction::WheelUp
+            } else {
+                MouseAction::WheelDown
+            };
+            for _ in 0..lines.unsigned_abs() {
+                self.report(action, cell, state.modifiers, mode);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
+            && !state.modifiers.shift()
+        {
+            // less、man 这类全屏程序：滚轮滚的是内容，不是回看。
+            self.session.write_input(&wheel_as_arrows(lines));
+        } else {
+            self.session.emulator.scroll(Scroll::Delta(lines));
+            shell.request_redraw();
         }
     }
 
@@ -565,5 +646,36 @@ where
             run.color,
             bounds,
         );
+    }
+}
+
+struct TerminalTouchTarget<'a, 'b, 'c> {
+    grid: &'a TerminalGrid<'b>,
+    state: &'a mut GridState,
+    anchor: Point,
+    bounds: Rectangle,
+    shell: &'a mut Shell<'c, Message>,
+}
+
+impl ScrollTarget for TerminalTouchTarget<'_, '_, '_> {
+    fn scroll(&mut self, orientation: Orientation, delta: f32) -> (f32, f32) {
+        if orientation != Orientation::Vertical {
+            return (0.0, 0.0);
+        }
+        self.state.wheel_lines += -delta / CELL_HEIGHT;
+        let lines = self.state.wheel_lines.trunc() as i32;
+        if lines != 0 {
+            self.state.wheel_lines -= lines as f32;
+            self.grid
+                .scroll_lines(self.state, lines, self.anchor, self.bounds, self.shell);
+        }
+        (delta, 0.0)
+    }
+
+    fn extent(&self, orientation: Orientation) -> f32 {
+        match orientation {
+            Orientation::Horizontal => self.bounds.width,
+            Orientation::Vertical => self.bounds.height,
+        }
     }
 }

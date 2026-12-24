@@ -429,13 +429,14 @@ where
                 ]
                 .into()
             }
-            _ => slider(0.0..=duration_seconds, position_seconds, |value: f32| {
-                Message::from(PreviewMessage::AudioPreviewSeekRequested(value))
-            })
-            .on_release(Message::from(PreviewMessage::AudioPreviewSeekCommitted))
-            .step(AUDIO_PROGRESS_SLIDER_STEP_SECONDS)
-            .width(Length::Fill)
-            .into(),
+            _ => bennu_theme::touch::direct_touch(
+                slider(0.0..=duration_seconds, position_seconds, |value: f32| {
+                    Message::from(PreviewMessage::AudioPreviewSeekRequested(value))
+                })
+                .on_release(Message::from(PreviewMessage::AudioPreviewSeekCommitted))
+                .step(AUDIO_PROGRESS_SLIDER_STEP_SECONDS)
+                .width(Length::Fill),
+            ),
         };
     container(picture)
         .width(Length::Fill)
@@ -542,11 +543,13 @@ where
 {
     row![
         themed_icon(IconSymbol::Volume2, IconTone::Normal, VOLUME_ICON_EDGE),
-        slider(0.0..=1.0, media_volume, |value: f32| {
-            Message::from(PreviewMessage::MediaVolumeChanged(value))
-        })
-        .step(AUDIO_VOLUME_SLIDER_STEP)
-        .width(Length::Fixed(VOLUME_SLIDER_WIDTH)),
+        bennu_theme::touch::direct_touch(
+            slider(0.0..=1.0, media_volume, |value: f32| {
+                Message::from(PreviewMessage::MediaVolumeChanged(value))
+            })
+            .step(AUDIO_VOLUME_SLIDER_STEP)
+            .width(Length::Fixed(VOLUME_SLIDER_WIDTH)),
+        ),
     ]
     .spacing(8)
     .align_y(Alignment::Center)

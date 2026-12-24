@@ -5,7 +5,7 @@ use std::time::Instant;
 use crate::pointer_motion::PointerMotion;
 use iced::advanced::widget::tree;
 use iced::advanced::{layout, overlay, renderer, widget, Clipboard, Layout, Shell, Widget};
-use iced::{mouse, Element, Event, Length, Point, Rectangle, Size, Vector};
+use iced::{mouse, touch, Element, Event, Length, Point, Rectangle, Size, Vector};
 
 /// 指针最后所在的位置（窗口坐标），由窗口根部的 [`track_pointer`] 静默写入。
 ///
@@ -175,6 +175,24 @@ where
             (state.held_move.due_before(event), &self.follow)
         {
             shell.publish(on_move(position));
+        }
+        if let Event::Touch(touch::Event::FingerPressed { position, .. }) = event {
+            if let Some(tracked) = &self.position {
+                tracked.set(Some(*position));
+                tracked.motion.record(Instant::now());
+            }
+            if let PointerFollow::Band {
+                top,
+                bottom,
+                on_move,
+            } = &self.follow
+            {
+                let in_band = (*top..=*bottom).contains(&position.y);
+                if state.in_band != Some(in_band) {
+                    state.in_band = Some(in_band);
+                    shell.publish(on_move(*position));
+                }
+            }
         }
         // 指针出了窗口，宿主就把底部控件藏了；从底边移回来直接落在那一条里，不算进出的话
         // 控件就一直不出来。所以出窗口就忘掉在不在那一条，回来的第一次移动照发。

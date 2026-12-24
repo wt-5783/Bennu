@@ -7,7 +7,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use bennu_theme::smooth_scroll::{MosInertia, TouchScroll};
+use bennu_theme::smooth_scroll::{MosInertia, TouchScroll, TouchScrollSlot};
+use bennu_theme::touch::{TouchRole, TouchZoneMarker};
 use iced::advanced::mouse::{click, Click};
 use iced::advanced::text::{Paragraph, Renderer as TextRenderer};
 use iced::advanced::widget::operation::scrollable::{AbsoluteOffset, RelativeOffset};
@@ -136,6 +137,7 @@ struct TextPreviewViewerState {
     /// 滚轮惯性、触控板的滑行和回弹：查看器自己就是滚动区，在每帧的 tick 里推进，不经过宿主。
     inertia: MosInertia,
     touch: TouchScroll,
+    touch_slot: TouchScrollSlot,
     reported_viewport: Option<TextViewport>,
     pending_events: Vec<TextViewerEvent>,
 }
@@ -287,6 +289,18 @@ where
         // 后引擎的 `focus_preview_keyboard` 经 custom 认出查看器的状态。
         operation.focusable(Some(&self.id), bounds, state);
         operation.custom(Some(&self.id), bounds, state);
+        state.touch_slot.axis = bennu_theme::smooth_scroll::SmoothScrollAxis::Both;
+        state.touch_slot.can_scroll_x = state.max_scroll_x() > 0.0;
+        state.touch_slot.can_scroll_y = geometry.content_height > bounds.height;
+        state.touch_slot.is_animating =
+            state.touch.is_coasting() || state.touch.next_redraw().is_some() || state.inertia.is_active();
+        operation.custom(Some(&self.id), bounds, &mut state.touch_slot);
+        for track in scrollbar::active_track_bounds(state, self.document, bounds)
+            .into_iter()
+            .flatten()
+        {
+            operation.custom(None, track, &mut TouchZoneMarker(TouchRole::DirectDrag));
+        }
         operation.scrollable(
             Some(&self.id),
             bounds,

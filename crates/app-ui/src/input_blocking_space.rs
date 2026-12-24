@@ -49,6 +49,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for InputBlockingSpac
                 event,
                 Event::Mouse(mouse::Event::ButtonPressed(_))
                     | Event::Mouse(mouse::Event::ButtonReleased(_))
+                    | Event::Touch(_)
             )
         {
             shell.capture_event();

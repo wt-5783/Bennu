@@ -44,6 +44,7 @@ pub mod segmented_buttons;
 pub mod sidebar_rows;
 pub mod smooth_scroll;
 pub mod styles;
+pub mod touch;
 pub mod translated_surface;
 pub mod typography;
 pub mod virtual_range;

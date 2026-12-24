@@ -361,3 +361,63 @@ fn a_vertical_scroller_still_ignores_the_sideways_part() {
     harness.pixels_xy(-30.0, -10.0);
     assert_eq!(harness.offsets(), Vector::new(0.0, 10.0));
 }
+
+#[test]
+fn touch_scroll_slot_commands_follow_release_and_grab() {
+    struct SendSlot(Option<TouchScrollCommand>);
+    impl Operation for SendSlot {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn custom(&mut self, _id: Option<&widget::Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+            if let Some(slot) = state.downcast_mut::<TouchScrollSlot>() {
+                slot.pending = self.0.take();
+            }
+        }
+    }
+
+    let mut harness = Harness::new(keyboard::Modifiers::empty());
+    let start = Instant::now();
+    for step in 0..5 {
+        let mut op = SendSlot(Some(TouchScrollCommand::Follow {
+            delta: Vector::new(0.0, 12.0),
+            at: start + Duration::from_millis(8 * step),
+        }));
+        harness.element.as_widget_mut().operate(
+            &mut harness.tree,
+            Layout::new(&harness.node),
+            &(),
+            &mut op,
+        );
+        harness.frame(start + Duration::from_millis(8 * step));
+    }
+    assert_eq!(harness.offset(), 60.0);
+
+    let mut op = SendSlot(Some(TouchScrollCommand::Release {
+        at: start + Duration::from_millis(40),
+    }));
+    harness.element.as_widget_mut().operate(
+        &mut harness.tree,
+        Layout::new(&harness.node),
+        &(),
+        &mut op,
+    );
+    let redraw = harness.frame(start + Duration::from_millis(40));
+    assert_ne!(redraw, window::RedrawRequest::Wait);
+
+    // Grab stops coasting immediately.
+    let mut op = SendSlot(Some(TouchScrollCommand::Grab));
+    harness.element.as_widget_mut().operate(
+        &mut harness.tree,
+        Layout::new(&harness.node),
+        &(),
+        &mut op,
+    );
+    harness.frame(start + Duration::from_millis(56));
+    let settled_offset = harness.offset();
+    assert_eq!(
+        harness.frame(start + Duration::from_millis(72)),
+        window::RedrawRequest::Wait
+    );
+    assert_eq!(harness.offset(), settled_offset);
+}

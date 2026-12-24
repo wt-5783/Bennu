@@ -117,11 +117,12 @@ where
     // 与主窗口侧栏一致的拖动手柄：透明占位 + 横向调整光标。
     let handle = container(Space::new().width(Length::Fixed(SQLITE_RESIZE_HANDLE_WIDTH)))
         .height(Length::Fill);
-    mouse_area(handle)
-        .on_press(Message::from(PreviewMessage::SqliteTablesResizeStarted))
-        .on_release(on_drag_finished())
-        .interaction(iced::mouse::Interaction::ResizingHorizontally)
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(handle)
+            .on_press(Message::from(PreviewMessage::SqliteTablesResizeStarted))
+            .on_release(on_drag_finished())
+            .interaction(iced::mouse::Interaction::ResizingHorizontally),
+    )
 }
 
 fn sqlite_table_list<'a, Message>(

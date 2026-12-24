@@ -108,3 +108,43 @@ fn lifting_the_fingers_with_ctrl_held_does_not_zoom() {
     );
     assert!(state.pending_events.is_empty());
 }
+
+#[test]
+fn touch_scroll_slot_commands_scroll_and_bounce_text_viewer() {
+    use bennu_theme::smooth_scroll::TouchScrollCommand;
+
+    let document = document_from_bytes(lines(4_000), TextJump::Start);
+    let mut state = synced_state(&document);
+    let mut clipboard = RecordingClipboard::default();
+    let start = Instant::now();
+
+    for step in 0..5 {
+        state.touch_slot.pending = Some(TouchScrollCommand::Follow {
+            delta: Vector::new(0.0, 12.0),
+            at: start + Duration::from_millis(8 * step),
+        });
+        let tick = Event::Window(iced::window::Event::RedrawRequested(
+            start + Duration::from_millis(8 * step),
+        ));
+        let outcome = send(&mut state, &document, tick, at(100.0, 100.0), &mut clipboard);
+        assert!(outcome.captured);
+    }
+    let after_drag = (state.anchor, state.pixel);
+    assert!(after_drag > (0, 0.0));
+
+    state.touch_slot.pending = Some(TouchScrollCommand::Release {
+        at: start + Duration::from_millis(40),
+    });
+    send(
+        &mut state,
+        &document,
+        Event::Window(iced::window::Event::RedrawRequested(
+            start + Duration::from_millis(40),
+        )),
+        at(100.0, 100.0),
+        &mut clipboard,
+    );
+    settle(&mut state, &document);
+    assert!((state.anchor, state.pixel) > after_drag);
+    assert!(!state.touch.is_active());
+}

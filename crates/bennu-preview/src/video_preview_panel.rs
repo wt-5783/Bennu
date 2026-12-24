@@ -394,7 +394,7 @@ where
 {
     row![
         faded_media_icon(IconSymbol::Volume2, AUDIO_CONTROL_ICON_SIZE, opacity),
-        video_volume_slider(media_volume, opacity).width(Length::Fill),
+        bennu_theme::touch::direct_touch(video_volume_slider(media_volume, opacity).width(Length::Fill)),
     ]
     .spacing(VIDEO_VOLUME_ICON_GAP)
     .align_y(Alignment::Center)

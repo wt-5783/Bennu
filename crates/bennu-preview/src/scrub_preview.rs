@@ -81,7 +81,7 @@ where
             slider: slider.into(),
             preview,
         }),
-        None => slider.into(),
+        None => bennu_theme::touch::direct_touch(slider),
     }
 }
 
@@ -145,6 +145,11 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        operation.custom(
+            None,
+            layout.bounds(),
+            &mut bennu_theme::touch::TouchZoneMarker(bennu_theme::touch::TouchRole::DirectDrag),
+        );
         self.slider
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -175,11 +180,15 @@ where
         let state = tree.state.downcast_mut::<ScrubState>();
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. })
                 if cursor.is_over(bounds) =>
             {
                 state.dragging = true;
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(
+                iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. },
+            ) => {
                 state.dragging = false;
             }
             _ => {}

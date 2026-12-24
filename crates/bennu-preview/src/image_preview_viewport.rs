@@ -1,4 +1,4 @@
-use iced::{mouse, Point, Size};
+use iced::{mouse, Point, Size, Vector};
 
 use crate::engine::PreviewLoadSurface;
 
@@ -169,6 +169,12 @@ pub enum PreviewImageViewportMessage {
     PanEnded,
     /// 滚轮缩放，围着指针所在处。
     Zoomed(mouse::ScrollDelta, Point),
+    /// 双指捏合：按锚点连续缩放并叠加双指中心平移。
+    Pinched {
+        multiplier: f32,
+        anchor: Point,
+        pan_delta: Vector,
+    },
     /// 双击：缩放着就回到适应窗口，否则以指针为中心放到 1:1。
     DoubleClicked(Point),
     /// 按钮、+/- 键：放大/缩小一档，围着中心。

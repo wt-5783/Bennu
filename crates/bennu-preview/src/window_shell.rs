@@ -361,11 +361,11 @@ fn resize_zone<'a, Message: Clone + 'a>(
             Interaction::ResizingDiagonallyUp,
         ),
     };
-    container(
+    container(bennu_theme::touch::direct_touch(
         mouse_area(Space::new().width(width).height(height))
             .on_press(message)
             .interaction(interaction),
-    )
+    ))
     .width(Length::Fill)
     .height(Length::Fill)
     .align_x(horizontal)

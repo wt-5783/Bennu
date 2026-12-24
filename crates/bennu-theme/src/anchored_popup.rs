@@ -1,5 +1,5 @@
 use iced::advanced::{layout, overlay, renderer, widget, Clipboard, Layout, Shell, Widget};
-use iced::mouse;
+use iced::{mouse, touch};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector};
 
 const POPUP_GAP: f32 = 4.0;
@@ -357,10 +357,13 @@ where
         shell: &mut Shell<'_, Message>,
     ) {
         let bounds = layout.bounds();
-        if let (Some(on_outside_press), Event::Mouse(mouse::Event::ButtonPressed(_))) =
-            (self.on_outside_press, event)
-        {
-            let pressed_outside = cursor.position().is_some_and(|position| {
+        if let Some(on_outside_press) = self.on_outside_press {
+            let outside_position = match event {
+                Event::Mouse(mouse::Event::ButtonPressed(_)) => cursor.position(),
+                Event::Touch(touch::Event::FingerPressed { position, .. }) => Some(*position),
+                _ => None,
+            };
+            let pressed_outside = outside_position.is_some_and(|position| {
                 !bounds.contains(position) && !self.anchor_bounds.contains(position)
             });
             if pressed_outside {
@@ -497,9 +500,14 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_)))
-            && !cursor.is_over(layout.bounds())
-        {
+        let outside_press = match event {
+            Event::Mouse(mouse::Event::ButtonPressed(_)) => !cursor.is_over(layout.bounds()),
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                !layout.bounds().contains(*position)
+            }
+            _ => false,
+        };
+        if outside_press {
             shell.publish(self.on_dismiss.clone());
         }
         self.content.as_widget_mut().update(
@@ -621,6 +629,42 @@ mod tests {
             press_at(Point::new(300.0, 50.0)),
             (vec![Message::Dismissed], true)
         );
+    }
+
+    #[test]
+    fn a_touch_outside_the_menu_also_dismisses_it() {
+        let mut popup: AnchoredPopup<'static, Message, iced::Theme, ()> = AnchoredPopup {
+            anchor: sized(60.0, 24.0),
+            popup: Some(sized(120.0, 200.0)),
+            placement: PopupPlacement::DropUp,
+            on_outside_press: Some(Box::new(|| Message::Dismissed)),
+        };
+        let mut tree = widget::Tree::new(&popup as &dyn Widget<Message, iced::Theme, ()>);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0));
+        let node = popup
+            .layout(&mut tree, &(), &limits)
+            .move_to(Point::new(20.0, 360.0));
+        let window = Rectangle::new(Point::ORIGIN, Size::new(400.0, 400.0));
+        let mut overlay = popup
+            .overlay(&mut tree, Layout::new(&node), &(), &window, Vector::ZERO)
+            .expect("an open popup has an overlay");
+        let overlay_node = overlay.as_overlay_mut().layout(&(), window.size());
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        overlay.as_overlay_mut().update(
+            &Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::new(300.0, 50.0),
+            }),
+            Layout::new(&overlay_node),
+            mouse::Cursor::Available(Point::new(300.0, 50.0)),
+            &(),
+            &mut NoClipboard,
+            &mut shell,
+        );
+        let captured = shell.is_event_captured();
+        assert_eq!(messages, vec![Message::Dismissed]);
+        assert!(captured);
     }
 
     #[test]

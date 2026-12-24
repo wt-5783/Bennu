@@ -34,6 +34,44 @@ enum Wheel {
     Stop,
 }
 
+/// 触控板/触屏手势通过 `Operation::custom` 发给滚动区的命令。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TouchScrollCommand {
+    Grab,
+    Follow { delta: Vector, at: Instant },
+    Release { at: Instant },
+}
+
+/// 滚动区暴露给窗口根部触屏仲裁器的状态槽位（通过 `Operation::custom` 读写）。
+#[derive(Debug, Clone)]
+pub struct TouchScrollSlot {
+    pub axis: SmoothScrollAxis,
+    pub standalone: bool,
+    pub can_scroll_x: bool,
+    pub can_scroll_y: bool,
+    pub is_animating: bool,
+    pub pending: Option<TouchScrollCommand>,
+}
+
+impl Default for TouchScrollSlot {
+    fn default() -> Self {
+        Self::new(SmoothScrollAxis::Both)
+    }
+}
+
+impl TouchScrollSlot {
+    pub fn new(axis: SmoothScrollAxis) -> Self {
+        Self {
+            axis,
+            standalone: false,
+            can_scroll_x: false,
+            can_scroll_y: false,
+            is_animating: false,
+            pending: None,
+        }
+    }
+}
+
 /// 认领滚轮的里层和推进惯性的外层之间：滚轮往外交，拉过边缘的位移往里给。
 #[derive(Debug, Default)]
 struct Link {
@@ -50,7 +88,7 @@ pub struct SmoothScroll<'a, Message> {
     on_ctrl_wheel: Option<OnCtrlWheel<'a, Message>>,
 }
 
-type OnCtrlWheel<'a, Message> = Rc<dyn Fn(mouse::ScrollDelta) -> Message + 'a>;
+type OnCtrlWheel<'a, Message> = Rc<dyn Fn(mouse::ScrollDelta) -> Option<Message> + 'a>;
 
 pub fn smooth_scroll<'a, Message>(axis: SmoothScrollAxis) -> SmoothScroll<'a, Message> {
     SmoothScroll {
@@ -65,6 +103,15 @@ impl<'a, Message: 'a> SmoothScroll<'a, Message> {
     pub fn on_ctrl_wheel(
         mut self,
         on_ctrl_wheel: impl Fn(mouse::ScrollDelta) -> Message + 'a,
+    ) -> Self {
+        self.on_ctrl_wheel = Some(Rc::new(move |delta| Some(on_ctrl_wheel(delta))));
+        self
+    }
+
+    /// Ctrl+滚轮不滚动，按需交给应用（返回 `None` 时仍阻止本次滚轮触发滚动）。
+    pub fn on_ctrl_wheel_maybe(
+        mut self,
+        on_ctrl_wheel: impl Fn(mouse::ScrollDelta) -> Option<Message> + 'a,
     ) -> Self {
         self.on_ctrl_wheel = Some(Rc::new(on_ctrl_wheel));
         self
@@ -88,6 +135,7 @@ impl<'a, Message: 'a> SmoothScroll<'a, Message> {
     ) -> Element<'a, Message, Theme, Renderer> {
         Element::new(InertiaDriver {
             content: scroller.into(),
+            axis: self.axis,
             link: Rc::clone(&self.link),
         })
     }
@@ -205,7 +253,9 @@ where
         }
         let modifiers = tree.state.downcast_ref::<CaptureState>().modifiers;
         if let Some(on_ctrl_wheel) = self.on_ctrl_wheel.as_ref().filter(|_| modifiers.control()) {
-            shell.publish(on_ctrl_wheel(*delta));
+            if let Some(message) = on_ctrl_wheel(*delta) {
+                shell.publish(message);
+            }
             self.link.wheel.set(Some(Wheel::Stop));
             shell.capture_event();
             return;
@@ -295,16 +345,29 @@ where
 
 struct InertiaDriver<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    axis: SmoothScrollAxis,
     link: Rc<Link>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DriverState {
     inertia: MosInertia,
     touch: TouchScroll,
     /// 上一步自己滚完后滚动区应在的位置；下一步前看到的不是它，说明到边了或别处挪过
     /// （拖滚动条、程序跳转），滚轮惯性、触控板滑行就停下，不跟它拉扯。
     expected: Option<Vector>,
+    touch_slot: TouchScrollSlot,
+}
+
+impl Default for DriverState {
+    fn default() -> Self {
+        Self {
+            inertia: MosInertia::default(),
+            touch: TouchScroll::default(),
+            expected: None,
+            touch_slot: TouchScrollSlot::new(SmoothScrollAxis::Vertical),
+        }
+    }
 }
 
 impl DriverState {
@@ -362,6 +425,11 @@ where
         renderer: &Renderer,
         operation: &mut dyn Operation,
     ) {
+        let state = tree.state.downcast_mut::<DriverState>();
+        state.touch_slot.axis = self.axis;
+        state.touch_slot.is_animating =
+            state.touch.is_coasting() || state.touch.next_redraw().is_some() || state.inertia.is_active();
+        operation.custom(None, layout.bounds(), &mut state.touch_slot);
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -383,6 +451,36 @@ where
         } = tree;
         let state = state.downcast_mut::<DriverState>();
         let content = self.content.as_widget_mut();
+        if let Some(command) = state.touch_slot.pending.take() {
+            match command {
+                TouchScrollCommand::Grab => {
+                    state.inertia.stop();
+                    state.expected = None;
+                    state.touch.grab();
+                }
+                TouchScrollCommand::Follow { delta, at } => {
+                    state.inertia.stop();
+                    state.expected = None;
+                    let touch = &mut state.touch;
+                    with_first_scroller(content, &mut children[0], layout, renderer, |scroller| {
+                        touch.follow_touch(delta, at, scroller);
+                    });
+                }
+                TouchScrollCommand::Release { at } => {
+                    if state.touch.is_held() {
+                        state.expected = None;
+                        state.touch.release(at);
+                    }
+                }
+            }
+            self.link.displacement.set(state.touch.displacement());
+            shell.request_redraw();
+            if let Some(next) = state.touch.next_redraw() {
+                shell.request_redraw_at(next);
+            }
+            shell.capture_event();
+            return;
+        }
         // 先滚再把这一帧交给滚动区：它在同一轮里报告新位置，应用按新位置排的内容赶得上这一帧。
         if let Event::Window(window::Event::RedrawRequested(now)) = event {
             step(

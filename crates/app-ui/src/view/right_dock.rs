@@ -30,19 +30,20 @@ pub(crate) fn dock_panel_label(panel: DockPanel) -> String {
 /// 右侧停靠区：左缘拖宽带 + 从上到下几格，格间是可拖的分隔线。只在栏显示时挂进窗格那一行；
 /// 宽度用生效值，窗口窄时先让路。
 pub(crate) fn right_dock(browser: &FileBrowser) -> Element<'_, Message> {
-    let handle: Element<'_, Message> = mouse_area(
-        row![
-            container(Space::new())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fill)
-                .style(column_resize_divider_style),
-            Space::new().width(Length::Fixed(RESIZE_HANDLE_WIDTH - 1.0)),
-        ]
-        .height(Length::Fill),
-    )
-    .on_press(Message::RightDock(RightDockMessage::WidthDragStarted))
-    .interaction(Interaction::ResizingHorizontally)
-    .into();
+    let handle: Element<'_, Message> = bennu_theme::touch::direct_touch(
+        mouse_area(
+            row![
+                container(Space::new())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fill)
+                    .style(column_resize_divider_style),
+                Space::new().width(Length::Fixed(RESIZE_HANDLE_WIDTH - 1.0)),
+            ]
+            .height(Length::Fill),
+        )
+        .on_press(Message::RightDock(RightDockMessage::WidthDragStarted))
+        .interaction(Interaction::ResizingHorizontally),
+    );
     let layout = browser.right_dock.layout();
     let drop = browser.right_dock_panel_drop().map(|(_, target)| target);
     let frames = browser.right_dock_group_frames();
@@ -200,25 +201,26 @@ fn close_button(panel: DockPanel) -> Element<'static, Message> {
 /// 格间分隔线:整条都是拖拽热区,中缝画 1px 线。
 fn divider(upper: usize) -> Element<'static, Message> {
     let top_padding = (DIVIDER_HEIGHT - 1.0) / 2.0;
-    mouse_area(
-        column![
-            Space::new()
-                .width(Length::Fill)
-                .height(Length::Fixed(top_padding)),
-            container(Space::new().height(Length::Fixed(1.0)))
-                .width(Length::Fill)
-                .style(column_resize_divider_style),
-            Space::new()
-                .width(Length::Fill)
-                .height(Length::Fixed(DIVIDER_HEIGHT - 1.0 - top_padding)),
-        ]
-        .width(Length::Fill),
+    bennu_theme::touch::direct_touch(
+        mouse_area(
+            column![
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(top_padding)),
+                container(Space::new().height(Length::Fixed(1.0)))
+                    .width(Length::Fill)
+                    .style(column_resize_divider_style),
+                Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fixed(DIVIDER_HEIGHT - 1.0 - top_padding)),
+            ]
+            .width(Length::Fill),
+        )
+        .on_press(Message::RightDock(RightDockMessage::DividerDragStarted(
+            upper,
+        )))
+        .interaction(Interaction::ResizingVertically),
     )
-    .on_press(Message::RightDock(RightDockMessage::DividerDragStarted(
-        upper,
-    )))
-    .interaction(Interaction::ResizingVertically)
-    .into()
 }
 
 /// 叠进这格是落点时的提示：整格淡色。另起一格的提示是缝上的那条线，见 [`gap_line`]。

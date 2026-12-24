@@ -8,10 +8,17 @@ use iced::advanced::widget::operation::{Operation, Outcome, Scrollable as Scroll
 use iced::advanced::widget::{self as advanced_widget, tree, Tree};
 use iced::advanced::{layout, overlay, Clipboard, Layout, Shell, Widget};
 use iced::time::{Duration, Instant};
-use iced::{mouse, window, Border, Element, Event, Length, Rectangle, Size, Vector};
+use iced::{mouse, touch, window, Border, Element, Event, Length, Rectangle, Size, Vector};
 
 use crate::styles::SCROLLBAR_HIT_WIDTH;
 use crate::ui_colors;
+
+/// 滚道当前激活的命中矩形：供窗口根部触屏仲裁器直接接管拖动。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollbarTrackHit {
+    pub vertical: Option<Rectangle>,
+    pub horizontal: Option<Rectangle>,
+}
 
 /// 滑块最短长度：内容极长时滑块也不得小于该值，实际长度仍受轨道钳制。
 pub const SCROLLBAR_MIN_THUMB_LENGTH: f32 = 28.0;
@@ -187,6 +194,21 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ScrollbarFrame<'_
         renderer: &iced::Renderer,
         operation: &mut dyn Operation,
     ) {
+        if let Some(scroll) = tree.state.downcast_ref::<ScrollbarFrameState>().scroll {
+            let mut tracks = ScrollbarTrackHit::default();
+            for &axis in self.axes {
+                if has_overflow(axis, scroll.viewport) {
+                    let bounds = track_bounds(axis, scroll, self.axes);
+                    match axis {
+                        ScrollbarAxis::Vertical => tracks.vertical = Some(bounds),
+                        ScrollbarAxis::Horizontal => tracks.horizontal = Some(bounds),
+                    }
+                }
+            }
+            if tracks.vertical.is_some() || tracks.horizontal.is_some() {
+                operation.custom(None, layout.bounds(), &mut tracks);
+            }
+        }
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
@@ -232,10 +254,16 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ScrollbarFrame<'_
                 .is_some_and(|scroll| cursor.is_over(track_bounds(axis, scroll, self.axes)));
             let expansion = state.expansion_mut(axis);
             match event {
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if over_strip => {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+                    if over_strip =>
+                {
                     expansion.pressed = true;
                 }
-                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                | Event::Touch(
+                    touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
+                ) => {
                     expansion.pressed = false;
                 }
                 _ => {}

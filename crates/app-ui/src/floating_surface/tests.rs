@@ -519,3 +519,60 @@ fn a_layer_that_captures_the_pointer_hides_it_from_what_is_underneath() {
     );
     assert_eq!(press(true), (mouse::Interaction::Idle, vec![]));
 }
+
+#[test]
+fn touch_outside_context_menu_dismisses_and_inside_does_not_leak_to_background() {
+    use iced::advanced::clipboard;
+    use iced::widget::{container, mouse_area, Space};
+    use iced::{touch, Font, Pixels};
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Msg {
+        Background,
+        Dismiss,
+    }
+
+    let bg = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
+        .on_press(Msg::Background);
+    let menu = FloatingContent {
+        element: container(Space::new().width(120.0).height(100.0)).into(),
+        placement: FloatingPlacement::At(Point::new(100.0, 100.0)),
+        captures_pointer: true,
+    };
+    let surface =
+        replaceable_context_menu_floating_surface(bg, vec![menu], Msg::Dismiss, window_area());
+    let mut renderer =
+        iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(13.0)));
+    let mut ui = UserInterface::build(surface, window_size(), Cache::default(), &mut renderer);
+
+    // 点在菜单外面：触发 Dismiss，不穿透到背景。
+    let outside = Point::new(20.0, 120.0);
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(1),
+            position: outside,
+        })],
+        mouse::Cursor::Available(outside),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert_eq!(messages, vec![Msg::Dismiss]);
+
+    // 点在菜单里面：既不 Dismiss 也不穿透到背景。
+    let inside = Point::new(130.0, 130.0);
+    let mut messages = Vec::new();
+    let _ = ui.update(
+        &[Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(2),
+            position: inside,
+        })],
+        mouse::Cursor::Available(inside),
+        &mut renderer,
+        &mut clipboard::Null,
+        &mut messages,
+    );
+    assert!(messages.is_empty());
+}

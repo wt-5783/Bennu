@@ -408,11 +408,12 @@ fn column_resize_divider(pane_id: BrowserPaneId, column_index: usize) -> Element
     .width(Length::Fixed(COLUMN_RESIZE_DIVIDER_WIDTH))
     .height(Length::Fill);
 
-    mouse_area(divider)
-        .on_press(Message::ColumnResizeStarted(pane_id, column_index))
-        .on_release(Message::DragSelectionFinished)
-        .interaction(iced::mouse::Interaction::ResizingHorizontally)
-        .into()
+    bennu_theme::touch::direct_touch(
+        mouse_area(divider)
+            .on_press(Message::ColumnResizeStarted(pane_id, column_index))
+            .on_release(Message::DragSelectionFinished)
+            .interaction(iced::mouse::Interaction::ResizingHorizontally),
+    )
 }
 
 fn column_message(message: String) -> Element<'static, Message> {
