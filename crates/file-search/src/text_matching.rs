@@ -1,7 +1,7 @@
-//! 搜索的唯一文本规则（参照 GNOME：LocalSearch 大小写折叠 + 去变音，Nautilus 无索引
-//! 引擎规范化后按子串匹配）。名称、内容、查询词、过滤与本地回退都经这里规范化和切词，
+//! 搜索的唯一文本规则。名称、内容、查询词、过滤与本地回退都经这里规范化和切词，
 //! 索引与回退因此对同一批文件给出同一组结果。
 
+use file_core::pinyin::{spelled_runs, SpelledRun};
 use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use unicase::UniCase;
 use unicode_segmentation::UnicodeSegmentation;
@@ -34,7 +34,7 @@ fn normalize_unicode_text(text: &str) -> String {
         .into_owned()
 }
 
-/// 只去组合变音符号各区块（与 LocalSearch 的 unaccent 同范围）。不按"组合类非零"一刀切：
+/// 只去组合变音符号各区块。不按"组合类非零"一刀切：
 /// 那会连日文浊点、希伯来/阿拉伯元音符号一起去掉，改变字义。
 fn is_combining_diacritic(character: char) -> bool {
     matches!(
@@ -65,10 +65,36 @@ impl SearchTerms {
         self.0.iter().map(String::as_str)
     }
 
-    /// 名称匹配：每个词都是规范化名称的子串。
+    /// 每个词都是规范化名称的子串。只认字面：自动规则拿它挑要动的文件。
     pub fn all_in_name(&self, search_name: &str) -> bool {
         self.iter().all(|term| search_name.contains(term))
     }
+
+    /// 搜索的名称匹配：每个词都在规范化名称里，或者是里面几个汉字的拼音。
+    pub fn find_name(&self, search_name: &str) -> bool {
+        self.iter().all(|term| term_finds_name(term, search_name))
+    }
+}
+
+/// 一个词能不能是拼音：至少两个字，全是 ASCII，有字母。一个字母差不多哪个名字都对得上。
+pub fn may_be_pinyin(term: &str) -> bool {
+    term.len() >= 2 && term.is_ascii() && term.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+/// 规范化名称里能照拼音读成这个词的每一处。
+pub fn pinyin_runs<'a>(
+    search_name: &'a str,
+    term: &'a str,
+) -> impl Iterator<Item = SpelledRun> + 'a {
+    (!search_name.is_ascii() && may_be_pinyin(term))
+        .then(|| spelled_runs(search_name, term))
+        .into_iter()
+        .flatten()
+}
+
+/// 已规范化的词在规范化名称里，或者是里面几个汉字的拼音。
+pub fn term_finds_name(term: &str, search_name: &str) -> bool {
+    search_name.contains(term) || pinyin_runs(search_name, term).next().is_some()
 }
 
 /// 规范化名称进索引的文本：每个连续 3 字的 UTF-8 字节写成十六进制，作一个 token。

@@ -1,28 +1,27 @@
 //! 搜索位置上的结果：命中转成标签的普通条目（列表、网格、选择、拖动、重命名都按普通
 //! 文件处理），条目装不下的摘要与高亮记在搜索状态的详情里，两边在这里一起变。
 
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use file_operations::{path_after_completed_migrations, CompletedPathMigrations};
-use file_search::{SearchHit, SearchQuery, SearchResultBatch};
+use file_search::{SearchQuery, SearchResultBatch};
 use tokio_util::sync::CancellationToken;
 
 use super::browser_panes::BrowserTab;
 use super::search::{
-    DirectoryFallbackOutcome, IndexedSearchRequest, SearchHitsPlacement, SearchRunId,
-    SEARCH_RESULT_TOTAL_LIMIT,
+    DirectoryFallbackOutcome, FoundEntries, IndexedSearchRequest, SearchHitsPlacement, SearchRunId,
+    SearchWorkspaceState,
 };
 use super::DirectoryCollectionPhase;
 
 impl BrowserTab {
-    /// 发起一次新查询：旧结果和选择清掉，等第一页。
+    /// 发起一次新查询：旧结果留着，第一页到了才换。
     pub(crate) fn begin_search_query(
         &mut self,
         query: SearchQuery,
     ) -> Option<(IndexedSearchRequest, CancellationToken)> {
-        let started = self.location.search_mut()?.begin_indexed_query(query);
-        self.clear_search_entries();
-        Some(started)
+        Some(self.location.search_mut()?.begin_indexed_query(query))
     }
 
     /// 还有下一页且没在等时发起下一页。
@@ -50,23 +49,38 @@ impl BrowserTab {
         else {
             return false;
         };
-        let (placement, hits) = search.accept_indexed_batch(request, batch);
-        self.place_search_hits(placement, hits);
+        let (placement, found) = search.accept_indexed_batch(batch);
+        self.place_found(placement, found);
         true
     }
 
-    /// 第一页失败：之前的结果不再算数。
-    pub(crate) fn accept_search_failure(&mut self, request: IndexedSearchRequest, message: String) {
-        let Some(search) = self.location.search_mut() else {
-            return;
-        };
-        if search.apply_indexed_failure(request, message) {
+    pub(crate) fn accept_search_failure(&mut self, message: String) {
+        if let Some(search) = self.location.search_mut() {
+            search.apply_indexed_failure(message);
+        }
+        self.drop_previous_results();
+    }
+
+    pub(crate) fn accept_search_cancellation(&mut self, request: IndexedSearchRequest) {
+        if let Some(search) = self.location.search_mut() {
+            search.apply_indexed_cancellation(request);
+        }
+        self.drop_previous_results();
+    }
+
+    /// 这一次一批结果都没来就结束了：标签上还是上一次的，不再算数。
+    fn drop_previous_results(&mut self) {
+        let ended_empty = self
+            .location
+            .search_mut()
+            .is_some_and(SearchWorkspaceState::ends_without_results);
+        if ended_empty {
             self.clear_search_entries();
         }
     }
 
     /// 本地回退扫描的一批结果，接在后面。
-    pub(crate) fn accept_fallback_hits(&mut self, run: SearchRunId, hits: Vec<SearchHit>) {
+    pub(crate) fn accept_fallback_entries(&mut self, run: SearchRunId, found: FoundEntries) {
         let Some(search) = self
             .location
             .search_mut()
@@ -74,8 +88,8 @@ impl BrowserTab {
         else {
             return;
         };
-        search.accept_directory_batch();
-        self.place_search_hits(SearchHitsPlacement::Append, hits);
+        let placement = search.accept_directory_batch();
+        self.place_found(placement, found);
     }
 
     pub(crate) fn finish_fallback_search(
@@ -89,6 +103,7 @@ impl BrowserTab {
             .filter(|search| search.accepts_directory_fallback(run))
         {
             search.finish_directory_fallback(outcome);
+            self.drop_previous_results();
         }
     }
 
@@ -113,8 +128,9 @@ impl BrowserTab {
         let Some(search) = self.location.search_mut() else {
             return false;
         };
-        let is_removed =
-            |path: &std::path::Path| removed.iter().any(|removed| path.starts_with(removed));
+        // 逐条比是结果数乘删掉的个数：搜出几千个全删时界面卡几秒。
+        let removed: HashSet<&Path> = removed.iter().map(PathBuf::as_path).collect();
+        let is_removed = |path: &Path| path.ancestors().any(|around| removed.contains(around));
         if !self.entries.iter().any(|entry| is_removed(entry.path())) {
             return false;
         }
@@ -131,17 +147,21 @@ impl BrowserTab {
         &mut self,
         changed: &[(PathBuf, Vec<file_core::Tag>)],
     ) -> bool {
+        let changed: HashMap<&Path, &Vec<file_core::Tag>> = changed
+            .iter()
+            .map(|(path, tags)| (path.as_path(), tags))
+            .collect();
         if self.location.search().is_none()
             || !self
                 .entries
                 .iter()
-                .any(|entry| changed.iter().any(|(path, _)| path == entry.path()))
+                .any(|entry| changed.contains_key(entry.path()))
         {
             return false;
         }
         for entry in self.entries.make_mut() {
-            if let Some((_, tags)) = changed.iter().find(|(path, _)| path == entry.path()) {
-                *entry = entry.with_tags(tags.clone());
+            if let Some(tags) = changed.get(entry.path()) {
+                *entry = entry.with_tags(tags.to_vec());
             }
         }
         true
@@ -185,40 +205,26 @@ impl BrowserTab {
     }
 
     fn clear_search_entries(&mut self) {
+        if let Some(search) = self.location.search_mut() {
+            search.details_mut().clear();
+        }
         self.entries.make_mut().clear();
         self.clear_selection();
         self.directory_collection_phase = DirectoryCollectionPhase::Ready;
     }
 
-    fn place_search_hits(&mut self, placement: SearchHitsPlacement, hits: Vec<SearchHit>) {
+    fn place_found(&mut self, placement: SearchHitsPlacement, found: FoundEntries) {
         let Some(search) = self.location.search_mut() else {
             return;
         };
-        let entries = hits
-            .iter()
-            .map(SearchHit::directory_entry)
-            .collect::<Vec<_>>();
-        let display_names = entries
-            .iter()
-            .map(|entry| entry.name().to_string_lossy().into_owned())
-            .collect::<Vec<_>>();
-        if placement == SearchHitsPlacement::Replace {
-            search.details_mut().clear();
-        }
-        search.remember_details(&hits, &display_names);
+        let details = search.details_mut();
         let listing = self.entries.make_mut();
         if placement == SearchHitsPlacement::Replace {
+            details.clear();
             listing.clear();
         }
-        listing.extend(entries);
-        let excess = listing.len().saturating_sub(SEARCH_RESULT_TOTAL_LIMIT);
-        if excess > 0 {
-            let details = search.details_mut();
-            for dropped in listing.drain(..excess) {
-                details.remove(dropped.path());
-            }
-            search.note_truncated();
-        }
+        details.extend(found.details);
+        listing.extend(found.entries);
         self.directory_collection_phase = DirectoryCollectionPhase::Ready;
         self.retain_direct_entry_selection();
     }

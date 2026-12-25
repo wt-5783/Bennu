@@ -13,11 +13,11 @@ use super::rows::{
 use super::TextDecoding;
 use super::{RowsRequest, EXTEND_BUDGET};
 use crate::delimited_table::{DelimitedTable, TABLE_HEAD_BYTES};
-use crate::markdown_render::RenderedMarkdown;
 use crate::text_preview::TextPreviewFormat;
+use tondo_ui::markdown::Document;
 
 /// Markdown 渲染模式要整篇读进内存再排版，超过这个大小只显示原文（第五轮决定）。
-pub const MARKDOWN_RENDER_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MARKDOWN_RENDER_LIMIT_BYTES: u64 = 2 * 1024 * 1024;
 /// 判断「末尾追加」时比对的原末尾字节数。
 const TAIL_BYTES: u64 = 64;
 /// 跳转与打开时，目标行之前、之后各读多少。
@@ -42,7 +42,7 @@ pub enum TextJump {
 /// 落点行在视口里的位置：顶到视口顶部；（文件末尾）贴住视口底部；（搜索、跳行）已经看得见
 /// 就不动，看不见就放到视口约三分之一高处。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JumpPlace {
+pub(crate) enum JumpPlace {
     Top,
     Bottom,
     Reveal,
@@ -50,7 +50,7 @@ pub enum JumpPlace {
 
 /// 一次读取的结果：连续的显示行、是否到了文件头/尾、落点行。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowBatch {
+pub(crate) struct RowBatch {
     pub(crate) rows: Vec<TextRow>,
     pub(crate) at_start: bool,
     pub(crate) at_end: bool,
@@ -69,7 +69,7 @@ pub(crate) struct FileStamp {
 
 /// 文件变化的结论。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FileChange {
+pub(crate) enum FileChange {
     Unchanged,
     /// 只在末尾追加了内容。
     Appended {
@@ -90,7 +90,7 @@ pub struct TextOpened {
     pub(crate) encoding_chosen: bool,
     pub(crate) stamp: FileStamp,
     pub(crate) batch: RowBatch,
-    pub(crate) markdown: Option<Arc<RenderedMarkdown>>,
+    pub(crate) markdown: Option<Arc<Document>>,
     pub(crate) table: Option<Arc<DelimitedTable>>,
     pub(crate) format: TextPreviewFormat,
 }
@@ -103,12 +103,6 @@ impl std::fmt::Debug for TextOpened {
             .field("len", &self.stamp.len)
             .field("rows", &self.batch.rows.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl TextOpened {
-    pub fn format(&self) -> TextPreviewFormat {
-        self.format
     }
 }
 
@@ -137,7 +131,7 @@ pub(crate) fn open_text(
         .then(|| read_whole_text(&reader))
         .transpose()?
         // 渲染要的解析（含代码块高亮）在这里、后台线程里做一次，画的时候只借用。
-        .map(|text| Arc::new(RenderedMarkdown::parse(&text)));
+        .map(|text| Arc::new(Document::parse(&text)));
     let table = (format == TextPreviewFormat::Delimited)
         .then(|| read_text_head(&reader, TABLE_HEAD_BYTES))
         .transpose()?
@@ -227,17 +221,39 @@ fn read_text_head(reader: &RowReader<'_>, limit: u64) -> io::Result<(String, boo
 
 pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
     let metadata = file.metadata()?;
-    let len = metadata.len();
-    let tail_start = len.saturating_sub(TAIL_BYTES);
-    let mut tail = vec![0; (len - tail_start) as usize];
-    let read = read_full(file, tail_start, &mut tail)?;
-    tail.truncate(read);
+    let mut len = metadata.len();
+    let mut tail = read_tail(file, len)?;
+    if (tail.len() as u64) < len.min(TAIL_BYTES) {
+        len = readable_len(file, len)?;
+        tail = read_tail(file, len)?;
+    }
     Ok(FileStamp {
         identity: (metadata.dev(), metadata.ino()),
         len,
         modified: metadata.modified().ok(),
         tail,
     })
+}
+
+fn read_tail(file: &File, len: u64) -> io::Result<Vec<u8>> {
+    let tail_start = len.saturating_sub(TAIL_BYTES);
+    let mut tail = vec![0; (len - tail_start) as usize];
+    let read = read_full(file, tail_start, &mut tail)?;
+    tail.truncate(read);
+    Ok(tail)
+}
+
+/// 真读得到多少字节：`/sys` 里的文件都说自己有一页，其实只有几个字。
+fn readable_len(file: &File, claimed: u64) -> io::Result<u64> {
+    let (mut readable, mut missing) = (0, claimed);
+    while readable < missing {
+        let middle = readable + (missing - readable) / 2;
+        match read_full(file, middle, &mut [0])? {
+            0 => missing = middle,
+            _ => readable = middle + 1,
+        }
+    }
+    Ok(readable)
 }
 
 /// 比对路径上现在的文件与上次的戳。

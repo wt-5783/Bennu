@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::sleep;
 
 use crate::directory_metadata::DiscoveredDirectoryEntry;
-use crate::scan::{is_hidden_name, ScanOptions};
+use crate::scan::ScanOptions;
 use crate::FileError;
 
 /// watcher 产出的一条条目级变更。新增/改名目标/内容变化的条目都在
@@ -48,7 +48,7 @@ pub struct DirectoryEntryChanges {
     pub changes: Vec<ResolvedEntryChange>,
 }
 
-/// inotify 用不了时轮询目录本身的间隔，取 KDE `KDirWatch` 本地目录的默认值：
+/// inotify 用不了时轮询目录本身的间隔：
 /// 每次只 stat 一个目录，代价很小。
 const DIRECTORY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -332,11 +332,7 @@ fn touched_paths(raw: Vec<RawEntryChange>) -> Vec<Touched> {
 fn resolve_touched(touched: Vec<Touched>) -> Vec<ResolvedEntryChange> {
     let found: Vec<Option<DiscoveredDirectoryEntry>> = touched
         .iter()
-        .map(|touched| {
-            let entry = observed_entry_at(&touched.path)?;
-            entry.read_attributes();
-            Some(entry)
-        })
+        .map(|touched| DiscoveredDirectoryEntry::read(&touched.path).ok())
         .collect();
     let present: HashSet<&Path> = touched
         .iter()
@@ -371,29 +367,6 @@ fn resolve_touched(touched: Vec<Touched>) -> Vec<ResolvedEntryChange> {
         }
     }
     resolved
-}
-
-fn observed_entry_at(path: &Path) -> Option<DiscoveredDirectoryEntry> {
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    let name = path.file_name()?.to_os_string();
-    let is_hidden = is_hidden_name(&name);
-    let file_type = metadata.file_type();
-    let kind = if file_type.is_dir() {
-        crate::entry::FileKind::Directory
-    } else if file_type.is_file() {
-        crate::entry::FileKind::File
-    } else if file_type.is_symlink() {
-        crate::entry::FileKind::Symlink
-    } else {
-        crate::entry::FileKind::Other
-    };
-    Some(DiscoveredDirectoryEntry::with_complete_filesystem_metadata(
-        path.to_path_buf(),
-        name,
-        kind,
-        is_hidden,
-        &metadata,
-    ))
 }
 
 #[cfg(test)]

@@ -217,7 +217,10 @@ pub(crate) fn task_summary(operation: &QueuedFileOperation, action_label: Option
 pub(crate) fn task_detail_text(task: &FileOperationTask) -> String {
     match task.status {
         // 准备中（复制、移动先数一遍时带已扫描的项数）。
-        FileOperationStatus::Running if task.is_preparing() => task.status_label(),
+        // 跨盘移动拷完以后等目标盘写完：字节数已经满了，不说在干什么像是卡住了。
+        FileOperationStatus::Running if task.is_preparing() || task.is_flushing() => {
+            task.status_label()
+        }
         FileOperationStatus::Running => {
             let parts = [
                 progress_amount_text(task),
@@ -450,6 +453,8 @@ mod tests {
             edits: file_core::MediaEdits::default(),
             photo_metadata: file_core::PhotoMetadata::Keep,
             output,
+            tuning: file_core::EncodeTuning::default(),
+            encoders: file_core::ConversionEncoderAvailability::unavailable(),
         };
 
         let beside = QueuedFileOperation::Convert {
@@ -491,7 +496,7 @@ mod tests {
                 task_id,
                 file_operations::FileOperationFinish::Failed(
                     full_error.clone(),
-                    file_operations::FileOperationOutcome::NoHistory
+                    &file_operations::FileOperationOutcome::NoHistory
                 ),
             ),
             Some(file_operations::FileOperationTerminalStatus::Failed)

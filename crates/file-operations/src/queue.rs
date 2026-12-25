@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use desktop_linux::FileAccess;
 use file_core::log_detail::sanitized_application_log_detail;
@@ -13,15 +14,15 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::outcome::{FileOperationOutcome, Landing};
-use crate::progress::{FileOperationProgress, FileOperationProgressUpdate, TransferEntryChange};
+use crate::progress::{FileOperationProgress, FileOperationProgressUpdate, TransferEntrySnapshot};
 use crate::progress_rate::ProgressRate;
 
 mod incoming;
 mod retry;
 use incoming::IncomingEntries;
-pub use incoming::{IncomingDirectory, IncomingEntry};
+pub use incoming::{IncomingDirectory, IncomingMember, IncomingMembers, IncomingProgress};
 
-/// 新建、收纳时的首选名，跟界面语言（同 GNOME、KDE）；被占用时 file-core 续编号。
+/// 新建、收纳时的首选名，跟界面语言；被占用时 file-core 续编号。
 pub fn new_directory_name() -> String {
     tr!("New Folder")
 }
@@ -334,6 +335,8 @@ pub enum FileOperationExecutionPhase {
         scanned_items: usize,
     },
     Executing,
+    /// 跨盘移动拷完了，等目标盘真写到盘上，写完才删源。
+    Flushing,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,17 +364,18 @@ impl FileOperationStatus {
 }
 
 /// 驱动报来的结束，带着已经做成的部分：完成的据此记下结果在哪，失败的据此算出重试做什么。
-pub enum FileOperationFinish {
-    Succeeded(FileOperationOutcome),
-    SucceededWithWarning(String, FileOperationOutcome),
+pub enum FileOperationFinish<'a> {
+    Succeeded(&'a FileOperationOutcome),
+    SucceededWithWarning(String, &'a FileOperationOutcome),
     Canceled,
     /// 出错原因和失败前已经做成的部分。
-    Failed(String, FileOperationOutcome),
+    Failed(String, &'a FileOperationOutcome),
 }
 
 pub struct FileOperationTask {
     pub id: u64,
-    pub operation: QueuedFileOperation,
+    /// 几万项的任务不复制来复制去，驱动、收尾都共用这一份。
+    pub operation: Arc<QueuedFileOperation>,
     pub status: FileOperationStatus,
     pub progress: FileOperationProgress,
     /// 最近一段的速度和剩余时间（任务行上显示）。
@@ -404,6 +408,9 @@ impl FileOperationTask {
                 FileOperationStatus::Running,
                 Some(FileOperationExecutionPhase::Preparing { scanned_items }),
             ) => tr!("Preparing · %1 scanned", scanned_items),
+            (FileOperationStatus::Running, Some(FileOperationExecutionPhase::Flushing)) => {
+                tr!("Writing to disk, then removing the originals")
+            }
             _ => self.status.label(),
         }
     }
@@ -416,6 +423,11 @@ impl FileOperationTask {
         )
     }
 
+    /// 都拷完了，在等目标盘写完。
+    pub fn is_flushing(&self) -> bool {
+        self.execution_phase == Some(FileOperationExecutionPhase::Flushing)
+    }
+
     /// 有驱动在做或在等的任务（运行、暂停、取消中）。
     fn is_active(&self) -> bool {
         !self.status.is_terminal()
@@ -424,7 +436,7 @@ impl FileOperationTask {
 
 pub struct RunningFileOperation {
     pub id: u64,
-    pub operation: QueuedFileOperation,
+    pub operation: Arc<QueuedFileOperation>,
     pub controls: FileOperationControls,
 }
 
@@ -503,7 +515,7 @@ impl FileOperationQueue {
         let (run_state_sender, run_state_receiver) = watch::channel(FileOperationRunState::Running);
         self.tasks.push(FileOperationTask {
             id,
-            operation,
+            operation: Arc::new(operation),
             status: FileOperationStatus::Running,
             progress: FileOperationProgress::pending(),
             rate: ProgressRate::default(),
@@ -545,7 +557,7 @@ impl FileOperationQueue {
         Some(task.running())
     }
 
-    pub fn operation(&self, id: u64) -> Option<&QueuedFileOperation> {
+    pub fn operation(&self, id: u64) -> Option<&Arc<QueuedFileOperation>> {
         self.tasks
             .iter()
             .find(|task| task.id == id)
@@ -580,6 +592,17 @@ impl FileOperationQueue {
         }
     }
 
+    /// 都拷完了，开始等目标盘写完。
+    pub fn start_flushing(&mut self, id: u64) {
+        if let Some(task) = self
+            .tasks
+            .iter_mut()
+            .find(|task| task.id == id && task.is_active())
+        {
+            task.execution_phase = Some(FileOperationExecutionPhase::Flushing);
+        }
+    }
+
     /// 只有运行中、取消中的任务收进度；暂停的冻结在当前值，终态的忽略迟到消息。
     pub fn update_progress(&mut self, id: u64, update: FileOperationProgressUpdate) {
         let Some(task) = self.tasks.iter_mut().find(|task| task.id == id) else {
@@ -601,7 +624,7 @@ impl FileOperationQueue {
     }
 
     /// 传入条目变了（执行器只报变了的）。暂停中的也收：条目在不在是事实，不像进度那样冻结显示。
-    pub fn update_incoming(&mut self, id: u64, changes: Vec<TransferEntryChange>) {
+    pub fn update_incoming(&mut self, id: u64, changes: Vec<TransferEntrySnapshot>) {
         let Some(task) = self
             .tasks
             .iter()
@@ -621,7 +644,7 @@ impl FileOperationQueue {
     pub fn finish(
         &mut self,
         id: u64,
-        outcome: FileOperationFinish,
+        outcome: FileOperationFinish<'_>,
     ) -> Option<FileOperationTerminalStatus> {
         let is_read = self.is_panel_open;
         let task = self
@@ -660,7 +683,7 @@ impl FileOperationQueue {
                     &sanitized_application_log_detail(&error),
                 );
                 task.error = Some(error);
-                task.retry = task.operation.retry_after(&done);
+                task.retry = task.operation.retry_after(done);
                 FileOperationTerminalStatus::Failed
             }
         };
@@ -711,6 +734,19 @@ impl FileOperationQueue {
             task.status = FileOperationStatus::Running;
             // 停着的那段不算进速度。
             task.rate.restart();
+        }
+    }
+
+    /// 任务停着等用户拿主意（目标盘放不下），可窗口关了、没人能答：它就按「没人答」那条失败收尾。
+    pub fn fail_unanswered(&self, id: u64) {
+        if let Some(task) = self
+            .tasks
+            .iter()
+            .find(|task| task.id == id && task.is_active())
+        {
+            let _ = task
+                .run_state_sender
+                .send(FileOperationRunState::ApplicationStopping);
         }
     }
 
@@ -781,7 +817,7 @@ impl FileOperationTask {
     fn running(&self) -> RunningFileOperation {
         RunningFileOperation {
             id: self.id,
-            operation: self.operation.clone(),
+            operation: Arc::clone(&self.operation),
             controls: FileOperationControls::new(
                 self.cancel.clone(),
                 self.run_state_receiver.clone(),

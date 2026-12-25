@@ -16,7 +16,10 @@ mod progress;
 mod progress_rate;
 mod queue;
 
-pub use events::{FileOperationEvent, FileOperationEventSender, FILE_OPERATION_EVENT_CAPACITY};
+pub use events::{
+    space_shortage_reason, FileOperationEvent, FileOperationEventSender,
+    FILE_OPERATION_EVENT_CAPACITY,
+};
 pub use executor::{check_administrator_transfer_conflicts, run_file_operation};
 pub use outcome::{
     completed_migrations_change_path, completed_migrations_leaving_directory_tree,
@@ -26,8 +29,8 @@ pub use outcome::{
     FileOperationOutcome, KeptNewFolder, Landing, RenameRejection,
 };
 pub use progress::{
-    CurrentFileProgress, FileOperationProgress, FileOperationProgressUpdate, TransferEntryChange,
-    TransferEntrySnapshot, TransferEntrySnapshotState,
+    CurrentFileProgress, FileOperationProgress, FileOperationProgressUpdate, TransferEntrySnapshot,
+    TransferEntrySnapshotState,
 };
 pub use progress_rate::ProgressRate;
 // 队列的公开面就是它自己声明为 pub 的那些项（模块私有细节仍是 pub(super)）。

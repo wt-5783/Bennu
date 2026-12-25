@@ -5,13 +5,19 @@ use std::string::FromUtf8Error;
 
 use thiserror::Error;
 
-use crate::wayland_data_device::{
-    SelectionContent, SelectionTarget, WaylandDataDevice, WaylandDataDeviceError, TEXT_MIME_TYPES,
-};
 use crate::FileAccess;
 
 pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub const URI_LIST_MIME: &str = "text/uri-list";
+
+/// 文字的几种叫法，按给出、想要的先后。
+const TEXT_MIME_TYPES: [&str; 5] = [
+    "text/plain;charset=utf-8",
+    "UTF8_STRING",
+    "text/plain",
+    "TEXT",
+    "STRING",
+];
 
 const IMAGE_MIME_EXTENSIONS: [(&str, &str); 5] = [
     ("image/png", "png"),
@@ -26,8 +32,8 @@ pub enum FileClipboardOperation {
     Move,
 }
 
-/// 剪贴板上的一批文件。以管理员身份看着的文件夹里复制的写成 `admin:///` 地址（同 GNOME
-/// 文件）：粘贴的一头据此知道要以管理员身份去读。
+/// 剪贴板上的一批文件。以管理员身份看着的文件夹里复制的写成 `admin:///` 地址：
+/// 粘贴的一头据此知道要以管理员身份去读。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileClipboardSelection {
     pub operation: FileClipboardOperation,
@@ -71,10 +77,6 @@ impl ClipboardImage {
 
 #[derive(Debug, Error)]
 pub enum FileClipboardError {
-    #[error("the desktop clipboard is not available")]
-    Unavailable,
-    #[error(transparent)]
-    DataDevice(#[from] WaylandDataDeviceError),
     #[error("the clipboard's {mime} is not UTF-8 text: {source}")]
     NotText {
         mime: String,
@@ -101,138 +103,86 @@ pub enum FileClipboardPayloadError {
     EmptySelection,
 }
 
-pub fn write_file_clipboard(
-    device: &WaylandDataDevice,
-    selection: &FileClipboardSelection,
-) -> Result<(), FileClipboardError> {
-    device.write_selection(
-        SelectionTarget::Clipboard,
-        file_selection_content(selection),
-    )?;
-    Ok(())
-}
+/// 读剪贴板时要哪几种，排在前面的优先：文件（带复制还是剪切的那种先）、图片、文字。对方给的那一种
+/// 读回来交给 [`parse_desktop_clipboard`]。
+pub const DESKTOP_CLIPBOARD_MIMES: [&str; 12] = [
+    GNOME_COPIED_FILES_MIME,
+    URI_LIST_MIME,
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/bmp",
+    "image/tiff",
+    TEXT_MIME_TYPES[0],
+    TEXT_MIME_TYPES[1],
+    TEXT_MIME_TYPES[2],
+    TEXT_MIME_TYPES[3],
+    TEXT_MIME_TYPES[4],
+];
 
-/// 把纯文字放进剪贴板（复制路径、校验值；复制文件走 [`write_file_clipboard`]）。
-pub fn write_desktop_clipboard_text(
-    device: &WaylandDataDevice,
-    text: String,
-) -> Result<(), FileClipboardError> {
-    device.write_selection(SelectionTarget::Clipboard, SelectionContent::text(text))?;
-    Ok(())
-}
-
-/// 文件放进剪贴板时给的格式：所有文字格式都是明文路径（终端粘贴出来就是路径），`text/uri-list` 是
-/// 百分号编码的地址（非 UTF-8 文件名也不丢），`x-special/gnome-copied-files` 带着复制还是剪切。
-fn file_selection_content(selection: &FileClipboardSelection) -> SelectionContent {
-    SelectionContent::text(serialize_plain_paths(&selection.paths))
-        .with_format(
-            URI_LIST_MIME,
-            uri_list(&selection.paths, selection.access)
-                .into_bytes()
-                .into(),
-        )
-        .with_format(
-            GNOME_COPIED_FILES_MIME,
-            serialize_gnome_copied_files(selection).into_bytes().into(),
-        )
-}
-
-pub async fn read_desktop_clipboard(
-    device: &WaylandDataDevice,
+/// 剪贴板里 `mime`（[`DESKTOP_CLIPBOARD_MIMES`] 之一）这一份算什么；空的是 `None`。
+pub fn parse_desktop_clipboard(
+    mime: &str,
+    bytes: Vec<u8>,
 ) -> Result<Option<DesktopClipboardContent>, FileClipboardError> {
-    let mime_types = device.selection_formats(SelectionTarget::Clipboard).await?;
-
-    if let Some(selection) = read_file_clipboard_from_mime_types(device, &mime_types).await? {
-        return Ok(Some(DesktopClipboardContent::Files(selection)));
+    if bytes.is_empty() {
+        return Ok(None);
     }
-
-    if let Some((mime, extension)) = select_image_mime(&mime_types) {
-        let bytes = device
-            .read_selection(SelectionTarget::Clipboard, mime)
-            .await?;
-        if !bytes.is_empty() {
-            return Ok(Some(DesktopClipboardContent::Image(ClipboardImage::new(
-                mime, extension, bytes,
-            ))));
-        }
-    }
-
-    if let Some(mime) = select_text_mime(&mime_types) {
-        let text = read_clipboard_text_payload(device, mime).await?;
-        if !text.is_empty() {
-            return Ok(Some(DesktopClipboardContent::Text(text)));
-        }
-    }
-
-    Ok(None)
-}
-
-async fn read_file_clipboard_from_mime_types(
-    device: &WaylandDataDevice,
-    mime_types: &[String],
-) -> Result<Option<FileClipboardSelection>, FileClipboardError> {
-    if mime_types
+    let image = IMAGE_MIME_EXTENSIONS
         .iter()
-        .any(|mime_type| mime_type == GNOME_COPIED_FILES_MIME)
-    {
-        let payload = read_clipboard_text_payload(device, GNOME_COPIED_FILES_MIME).await?;
-        let selection = parse_gnome_copied_files(&payload).map_err(|source| {
+        .find(|(candidate, _)| *candidate == mime);
+    if let Some((mime, extension)) = image {
+        return Ok(Some(DesktopClipboardContent::Image(ClipboardImage::new(
+            *mime, *extension, bytes,
+        ))));
+    }
+    let text = String::from_utf8(bytes).map_err(|source| FileClipboardError::NotText {
+        mime: mime.to_owned(),
+        source,
+    })?;
+    let selection = match mime {
+        GNOME_COPIED_FILES_MIME => parse_gnome_copied_files(&text).map_err(|source| {
             FileClipboardError::InvalidPayload {
                 mime: GNOME_COPIED_FILES_MIME,
                 source,
             }
-        })?;
-        return Ok(Some(selection));
-    }
-
-    if mime_types
-        .iter()
-        .any(|mime_type| mime_type == URI_LIST_MIME)
-    {
-        let payload = read_clipboard_text_payload(device, URI_LIST_MIME).await?;
-        let (paths, access) =
-            parse_uri_list(&payload).map_err(|source| FileClipboardError::InvalidPayload {
-                mime: URI_LIST_MIME,
-                source,
-            })?;
-        if paths.is_empty() {
-            return Ok(None);
+        })?,
+        URI_LIST_MIME => {
+            let (paths, access) =
+                parse_uri_list(&text).map_err(|source| FileClipboardError::InvalidPayload {
+                    mime: URI_LIST_MIME,
+                    source,
+                })?;
+            if paths.is_empty() {
+                return Ok(None);
+            }
+            FileClipboardSelection::new(FileClipboardOperation::Copy, paths, access)
         }
-        return Ok(Some(FileClipboardSelection::new(
-            FileClipboardOperation::Copy,
-            paths,
-            access,
-        )));
-    }
-
-    Ok(None)
+        _ => return Ok(Some(DesktopClipboardContent::Text(text))),
+    };
+    Ok(Some(DesktopClipboardContent::Files(selection)))
 }
 
-fn select_image_mime(mime_types: &[String]) -> Option<(&str, &str)> {
-    IMAGE_MIME_EXTENSIONS
-        .iter()
-        .find_map(|(candidate, extension)| {
-            mime_types
-                .iter()
-                .any(|mime_type| mime_type.eq_ignore_ascii_case(candidate))
-                .then_some((*candidate, *extension))
-        })
-}
+/// 文件放进剪贴板时给的格式：所有文字格式都是明文路径（终端粘贴出来就是路径），`text/uri-list` 是
+/// 百分号编码的地址（非 UTF-8 文件名也不丢），`x-special/gnome-copied-files` 带着复制还是剪切。
+pub const FILE_CLIPBOARD_MIMES: [&str; 7] = [
+    TEXT_MIME_TYPES[0],
+    TEXT_MIME_TYPES[1],
+    TEXT_MIME_TYPES[2],
+    TEXT_MIME_TYPES[3],
+    TEXT_MIME_TYPES[4],
+    URI_LIST_MIME,
+    GNOME_COPIED_FILES_MIME,
+];
 
-fn select_text_mime(mime_types: &[String]) -> Option<&str> {
-    for candidate in TEXT_MIME_TYPES {
-        if let Some(mime_type) = mime_types
-            .iter()
-            .find(|mime_type| mime_type.eq_ignore_ascii_case(candidate))
-        {
-            return Some(mime_type.as_str());
-        }
-    }
-
-    mime_types
-        .iter()
-        .find(|mime_type| mime_type.to_ascii_lowercase().starts_with("text/plain"))
-        .map(String::as_str)
+/// `selection` 按 `mime`（[`FILE_CLIPBOARD_MIMES`] 之一）写成的字节。
+pub fn file_clipboard_bytes(selection: &FileClipboardSelection, mime: &str) -> Vec<u8> {
+    let text = match mime {
+        URI_LIST_MIME => uri_list(&selection.paths, selection.access),
+        GNOME_COPIED_FILES_MIME => serialize_gnome_copied_files(selection),
+        _ => serialize_plain_paths(&selection.paths),
+    };
+    text.into_bytes()
 }
 
 pub fn serialize_gnome_copied_files(selection: &FileClipboardSelection) -> String {
@@ -268,8 +218,12 @@ pub fn parse_gnome_copied_files(
     Ok(FileClipboardSelection::new(operation, paths, access))
 }
 
-pub fn serialize_file_uri_list(paths: &[PathBuf]) -> String {
-    uri_list(paths, FileAccess::Own)
+/// 每个文件的 `file:` 地址（拖放）。
+pub fn file_uris(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| path_uri(path, FileAccess::Own))
+        .collect()
 }
 
 fn uri_list(paths: &[PathBuf], access: FileAccess) -> String {
@@ -328,24 +282,13 @@ fn uri_lines(payload: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
-async fn read_clipboard_text_payload(
-    device: &WaylandDataDevice,
-    mime: &str,
-) -> Result<String, FileClipboardError> {
-    let bytes = device
-        .read_selection(SelectionTarget::Clipboard, mime)
-        .await?;
-    String::from_utf8(bytes).map_err(|source| FileClipboardError::NotText {
-        mime: mime.to_owned(),
-        source,
-    })
-}
-
 fn path_uri(path: &Path, access: FileAccess) -> String {
-    let mut uri = String::from(match access {
+    let scheme = match access {
         FileAccess::Own => "file://",
         FileAccess::Administrator => "admin://",
-    });
+    };
+    let mut uri = String::with_capacity(scheme.len() + path.as_os_str().len());
+    uri.push_str(scheme);
     for byte in path.as_os_str().as_bytes() {
         match *byte {
             b'/' | b'-' | b'.' | b'_' | b'~' => uri.push(*byte as char),
@@ -439,13 +382,13 @@ mod tests {
             PathBuf::from(OsString::from_vec(b"/tmp/non-utf8-\xFF".to_vec())),
         ];
 
-        let payload = serialize_file_uri_list(&paths);
+        let uris = file_uris(&paths);
 
         assert_eq!(
-            payload,
-            "file:///tmp/Bennu/a%20b.txt\nfile:///tmp/non-utf8-%FF"
+            uris,
+            ["file:///tmp/Bennu/a%20b.txt", "file:///tmp/non-utf8-%FF"]
         );
-        assert_eq!(parse_file_uri_list(&payload).unwrap(), paths);
+        assert_eq!(parse_file_uri_list(&uris.join("\n")).unwrap(), paths);
     }
 
     #[test]
@@ -505,21 +448,18 @@ mod tests {
             FileAccess::Own,
         );
 
-        let content = file_selection_content(&selection);
-
         // 终端等只认文字的程序粘贴出来是路径本身，不是 `file:///tmp/a%20b`。
         for text_mime in TEXT_MIME_TYPES {
-            assert_eq!(content.bytes(text_mime).as_deref(), Some(&b"/tmp/a b"[..]));
+            assert_eq!(file_clipboard_bytes(&selection, text_mime), b"/tmp/a b");
         }
         assert_eq!(
-            content.bytes(URI_LIST_MIME).as_deref(),
-            Some(&b"file:///tmp/a%20b"[..])
+            file_clipboard_bytes(&selection, URI_LIST_MIME),
+            b"file:///tmp/a%20b"
         );
         assert_eq!(
-            content.bytes(GNOME_COPIED_FILES_MIME).as_deref(),
-            Some(&b"cut\nfile:///tmp/a%20b"[..])
+            file_clipboard_bytes(&selection, GNOME_COPIED_FILES_MIME),
+            b"cut\nfile:///tmp/a%20b"
         );
-        assert_eq!(content.mime_types().len(), TEXT_MIME_TYPES.len() + 2);
     }
 
     #[test]
@@ -535,21 +475,36 @@ mod tests {
     }
 
     #[test]
-    fn image_mime_selection_prefers_png() {
-        let mime_types = vec!["text/plain".to_owned(), "image/png".to_owned()];
-
-        let selected = select_image_mime(&mime_types);
-
-        assert_eq!(selected, Some(("image/png", "png")));
-    }
-
-    #[test]
-    fn text_mime_selection_accepts_plain_with_charset() {
-        let mime_types = vec!["text/plain;charset=utf-8".to_owned()];
-
-        let selected = select_text_mime(&mime_types);
-
-        assert_eq!(selected, Some("text/plain;charset=utf-8"));
+    fn each_clipboard_format_reads_back_as_what_it_carries() {
+        let selection = FileClipboardSelection::new(
+            FileClipboardOperation::Move,
+            vec![PathBuf::from("/root/a b")],
+            FileAccess::Administrator,
+        );
+        let read = |mime: &str| {
+            parse_desktop_clipboard(mime, file_clipboard_bytes(&selection, mime)).unwrap()
+        };
+        // 排在最前面的那种带着剪切和管理员身份。
+        assert_eq!(
+            read(DESKTOP_CLIPBOARD_MIMES[0]),
+            Some(DesktopClipboardContent::Files(selection.clone()))
+        );
+        assert_eq!(
+            read("UTF8_STRING"),
+            Some(DesktopClipboardContent::Text("/root/a b".to_owned()))
+        );
+        assert_eq!(
+            parse_desktop_clipboard("image/png", vec![1]).unwrap(),
+            Some(DesktopClipboardContent::Image(ClipboardImage::new(
+                "image/png",
+                "png",
+                vec![1]
+            )))
+        );
+        assert_eq!(
+            parse_desktop_clipboard("image/png", Vec::new()).unwrap(),
+            None
+        );
     }
 
     #[test]

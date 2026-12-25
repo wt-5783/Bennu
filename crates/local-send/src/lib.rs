@@ -1,6 +1,6 @@
 //! local-send：LocalSend v2 协议层 + 二维码下载服务。
 //!
-//! 纯协议/服务层，只依赖 tokio 生态，不依赖 iced；app-ui 通过本文件暴露的
+//! 纯协议/服务层，只依赖 tokio 生态，不依赖界面框架；app-ui 通过本文件暴露的
 //! 窄接口消费。公共 API 原则上只增不改形；例外是设备身份（2026-10）：本机
 //! fingerprint 必须等于出示的客户端证书哈希，旧接口让调用方自填 fingerprint、
 //! 直推每次另造身份，表达不了这条约束，所以 `ServiceConfig` 与直推入口改了形。
@@ -10,8 +10,7 @@
 //! （2026-11）：信任回调只能回答"信不信"，扫描还要知道收藏设备记住的地址，所以
 //! 换成服务持有的收藏快照（`ServiceConfig.favorites` + `ServiceHandle::set_favorites`）。
 //!
-//! 全部服务任务要求在 tokio 运行时上下文中使用（app-ui 的 iced tokio executor
-//! 已在 update/命令上下文进入 tokio runtime，见 design.md 阶段 A 结论）。
+//! 全部服务任务要求在 tokio 运行时上下文中使用。
 
 mod device;
 mod discovery;
@@ -22,6 +21,7 @@ mod outbound_tls;
 mod qr;
 mod receive;
 mod send;
+mod verification;
 
 #[cfg(test)]
 mod integration;
@@ -39,9 +39,12 @@ pub use device::{Announce, DeviceInfo, FileMetadata, PrepareUploadRequest, Prepa
 pub use error::LocalSendError;
 pub use link::{LinkControl, LinkEvent, LinkReceiveConfig, LinkReceiveHandle, LinkReceiveServer};
 pub use qr::{QrDownloadHandle, QrItem, QrSource};
-pub use receive::{ReceiveReport, ReceivedFile, ReceivedOutcome, TextLease};
+pub use receive::{
+    Inbox, ReceiveReport, ReceivedFile, ReceivedOutcome, TextLease, CONFIRM_TIMEOUT,
+};
 pub use send::prepare::{prepare_files, FileFailure, PrepareProgress, PreparedFiles};
 pub use send::{FileOutcome, FileReport, SendProgress, SendReport};
+pub use verification::{Verification, ICON_ALPHABET_LEN};
 
 use identity::DeviceIdentity;
 use send::DirectSender;
@@ -69,6 +72,12 @@ pub struct ServiceConfig {
     /// 收藏设备：接收时算信任，扫描时按记住的地址直接连。之后经
     /// `ServiceHandle::set_favorites` 更新，不用重启。
     pub favorites: Vec<Favorite>,
+}
+
+impl ServiceConfig {
+    fn receiving_port(&self) -> Option<u16> {
+        self.receiver.as_ref().map(|_| self.port)
+    }
 }
 
 /// 接收端配置：只有接收会用到的字段。改任何一项都经 `restart` 生效（同官方改 PIN
@@ -172,13 +181,20 @@ pub enum QrEvent {
     TimedOut,
 }
 
-/// 常驻服务事件。
+/// 网络上有谁、接收端还开着没有：只说这一代服务的事，重启就换一条流。
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
     /// 发现新设备或设备信息变化（address 已回填来源 IP）。
     DeviceSeen(DeviceInfo),
     /// 设备超过 30s 未刷新被剔除，或检测时连不上（UI 移除列表条目）。
     DeviceLost(DeviceInfo),
+    /// 接收端没开起来或已停止：每个服务只报一次，不重试；发现与直推不受影响。
+    ReceiverFailed(ReceiverFailure),
+}
+
+/// 别人发来的东西，从请求到结果（[`Inbox`]）：服务重启前后是同一条流。
+#[derive(Debug, Clone)]
+pub enum ReceiveEvent {
     /// 未信任设备请求发送文件，等待 UI 确认。
     IncomingRequest {
         device: DeviceInfo,
@@ -211,16 +227,13 @@ pub enum ServiceEvent {
         text: String,
         lease: TextLease,
     },
-    /// 接收端没开起来或已停止：每个服务只报一次，不重试；发现与直推不受影响。
-    ReceiverFailed(ReceiverFailure),
 }
 
-/// 常驻服务交给界面的事件。设备变化走广播，积压了丢掉也能整体刷新回来（[`ServiceEventsError::DevicesLagged`]）；
-/// 文字、确认请求、接收的结果只来一次，走有界队列，入了队才算收下。
+/// 一代常驻服务交给界面的事件。设备变化走广播，积压了丢掉也能整体刷新回来
+/// （[`ServiceEventsError::DevicesLagged`]）；接收端为什么没开起来只来一次，单独一条，挤不掉。
 pub struct ServiceEvents {
     devices: broadcast::Receiver<ServiceEvent>,
-    received: mpsc::Receiver<ServiceEvent>,
-    devices_open: bool,
+    receiver_failure: mpsc::Receiver<ReceiverFailure>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -232,18 +245,17 @@ pub enum ServiceEventsError {
 impl ServiceEvents {
     fn channel() -> (
         broadcast::Sender<ServiceEvent>,
-        mpsc::Sender<ServiceEvent>,
+        mpsc::Sender<ReceiverFailure>,
         Self,
     ) {
         let (discovery, devices) = broadcast::channel(EVENT_CAPACITY);
-        let (receiver, received) = mpsc::channel(EVENT_CAPACITY);
+        let (failure, receiver_failure) = mpsc::channel(1);
         (
             discovery,
-            receiver,
+            failure,
             Self {
                 devices,
-                received,
-                devices_open: true,
+                receiver_failure,
             },
         )
     }
@@ -251,20 +263,12 @@ impl ServiceEvents {
     pub async fn recv(&mut self) -> Result<ServiceEvent, ServiceEventsError> {
         use broadcast::error::RecvError;
 
-        loop {
-            if self.devices_open {
-                tokio::select! {
-                    Some(event) = self.received.recv() => return Ok(event),
-                    event = self.devices.recv() => match event {
-                        Ok(event) => return Ok(event),
-                        Err(RecvError::Lagged(count)) => return Err(ServiceEventsError::DevicesLagged(count)),
-                        Err(RecvError::Closed) => self.devices_open = false,
-                    },
-                    else => return Err(ServiceEventsError::Closed),
-                }
-            } else {
-                return self.received.recv().await.ok_or(ServiceEventsError::Closed);
-            }
+        tokio::select! {
+            Some(failure) = self.receiver_failure.recv() => Ok(ServiceEvent::ReceiverFailed(failure)),
+            event = self.devices.recv() => event.map_err(|error| match error {
+                RecvError::Lagged(count) => ServiceEventsError::DevicesLagged(count),
+                RecvError::Closed => ServiceEventsError::Closed,
+            }),
         }
     }
 }
@@ -284,11 +288,14 @@ pub struct ServiceHandle {
 /// UI → 常驻服务的命令（经无界通道路由到各服务任务）。
 enum ServiceCommand {
     /// 接收确认 Modal 的回写。
-    ResolveSession { session_id: String, accept: bool },
+    ResolveSession {
+        session_id: String,
+        accept: bool,
+    },
     /// 手动刷新：清空设备表（逐个广播 DeviceLost）并立即找一轮整的，找完回这个 oneshot。
     RefreshDevices(oneshot::Sender<()>),
-    /// 本机取消一次接收。
-    CancelReceive { session_id: String },
+    RefuseNewRequests,
+    TakeNewRequests,
 }
 
 impl ServiceHandle {
@@ -334,6 +341,13 @@ impl ServiceHandle {
         }
     }
 
+    /// 本机和 `peer` 两边对照的图标和字（见 `verification`）；`peer` 没开加密时指纹只是它
+    /// 自报的，对了也证明不了什么，是 `None`。
+    pub fn verification(&self, peer: &DeviceInfo) -> Option<Verification> {
+        peer.is_certified()
+            .then(|| Verification::between(self.sender.fingerprint(), &peer.fingerprint))
+    }
+
     /// 确认 Modal 回写：接受不是收藏的设备的请求。要"加入收藏"时先 `set_favorites`。
     pub fn accept_session(&self, session_id: &str) {
         let _ = self.commands.send(ServiceCommand::ResolveSession {
@@ -350,6 +364,16 @@ impl ServiceHandle {
         });
     }
 
+    /// 从现在起不收新的（文件、文字都回拒绝，还在等确认的也是），正在传的照常传完；
+    /// `take_new_requests` 再收。
+    pub fn refuse_new_requests(&self) {
+        let _ = self.commands.send(ServiceCommand::RefuseNewRequests);
+    }
+
+    pub fn take_new_requests(&self) {
+        let _ = self.commands.send(ServiceCommand::TakeNewRequests);
+    }
+
     /// 换收藏快照：立刻生效，下一个接收请求、下一轮扫描就按它来。持久化归 app-ui。
     pub fn set_favorites(&self, favorites: Vec<Favorite>) {
         self.favorites.send_replace(favorites);
@@ -363,14 +387,6 @@ impl ServiceHandle {
     ) -> impl Future<Output = Result<DeviceInfo, FindDeviceError>> + Send + 'static {
         let discovery = Arc::clone(&self.discovery);
         async move { discovery::find_device(&discovery, address).await }
-    }
-
-    /// 取消一次接收：收完的留着，收了一半的删掉，对方后面的文件发不进来；随后照常发
-    /// `ReceiveFinished`。
-    pub fn cancel_receive(&self, session_id: &str) {
-        let _ = self.commands.send(ServiceCommand::CancelReceive {
-            session_id: session_id.to_string(),
-        });
     }
 
     /// 手动刷新设备列表：清空现有条目，立即扫整个子网。future 结束即这一轮找完（服务停了
@@ -396,13 +412,16 @@ impl ServiceHandle {
     }
 
     /// 按新配置重启：关停本服务，新服务的接收端等本服务放掉接收端口后再绑定。
-    /// 进行中的接收照常传完；不等端口放掉就绑定，同端口必然冲突。
+    /// 不等端口放掉就绑定，同端口必然冲突。还在等确认的请求算拒绝；进行中的接收在 `inbox` 里照常传完，
+    /// 只有换了端口、关了接收时，还没开始传的那几个文件来不了，算取消。
     pub fn restart(
         self,
         config: ServiceConfig,
+        inbox: &Inbox,
     ) -> Result<(ServiceHandle, ServiceEvents), LocalSendError> {
+        inbox.listen_on(config.receiving_port());
         let _ = self.shutdown_tx.send(true);
-        LocalSendService::start_after(config, self.receiver_released)
+        LocalSendService::start_after(config, inbox, self.receiver_released)
     }
 }
 
@@ -416,12 +435,17 @@ impl LocalSendService {
     /// 任何端口、没有启动任何任务。接收端口绑定失败不返回 Err：发一次
     /// `ReceiverFailed` 事件后不重试（避免与已运行的 LocalSend 实例冲突风暴），
     /// 发现与直推照常。必须在 tokio 运行时上下文中调用。
-    pub fn start(config: ServiceConfig) -> Result<(ServiceHandle, ServiceEvents), LocalSendError> {
-        Self::start_after(config, receive::port_already_released())
+    pub fn start(
+        config: ServiceConfig,
+        inbox: &Inbox,
+    ) -> Result<(ServiceHandle, ServiceEvents), LocalSendError> {
+        inbox.listen_on(config.receiving_port());
+        Self::start_after(config, inbox, receive::port_already_released())
     }
 
     fn start_after(
         config: ServiceConfig,
+        inbox: &Inbox,
         previous_released: receive::PortReleased,
     ) -> Result<(ServiceHandle, ServiceEvents), LocalSendError> {
         let identity = DeviceIdentity::load_or_create(&config.identity_path)?;
@@ -435,7 +459,7 @@ impl LocalSendService {
         // 发现用的客户端不钉指纹：还不知道对方是谁，身份从回应的握手证书读。
         let client = outbound.client(None)?;
 
-        let (events, receive_events, events_rx) = ServiceEvents::channel();
+        let (events, receiver_failure, events_rx) = ServiceEvents::channel();
         let devices = Arc::new(Mutex::new(discovery::DeviceTable::new(
             own_device.fingerprint.clone(),
         )));
@@ -451,7 +475,7 @@ impl LocalSendService {
                     favorites_rx.clone(),
                     Arc::clone(&devices),
                     events.clone(),
-                    receive_events,
+                    inbox.clone(),
                     receive::CONFIRM_TIMEOUT,
                 ));
                 let released = receive::spawn_server(
@@ -459,6 +483,7 @@ impl LocalSendService {
                     config.port,
                     tls,
                     previous_released,
+                    receiver_failure,
                     shutdown_rx.clone(),
                 );
                 (
@@ -508,9 +533,14 @@ impl LocalSendService {
                                 state.resolve_pending(&session_id, accept);
                             }
                         }
-                        Some(ServiceCommand::CancelReceive { session_id }) => {
+                        Some(ServiceCommand::RefuseNewRequests) => {
                             if let Some(state) = &receive_state {
-                                state.sessions.end_session(&session_id).await;
+                                state.refuse_new_requests();
+                            }
+                        }
+                        Some(ServiceCommand::TakeNewRequests) => {
+                            if let Some(state) = &receive_state {
+                                state.take_new_requests();
                             }
                         }
                         Some(ServiceCommand::RefreshDevices(done)) => {
@@ -645,6 +675,26 @@ pub fn qr_image(url: &str) -> QrImage {
     QrImage { edge, rgba }
 }
 
+/// 链接的二维码（扫码下载、通过链接接收共用）的 SVG：白底黑模块加 4 模块静区，一个模块一个单位，画多大都
+/// 不糊（按像素放大的图在分数缩放下模块宽窄不一）。
+pub fn qr_svg(url: &str) -> String {
+    const QUIET_ZONE: usize = 4;
+    let code = qr_matrix(url);
+    let size = code.size;
+    let edge = size + QUIET_ZONE * 2;
+    let mut modules = String::new();
+    for y in 0..size {
+        for x in 0..size {
+            if code[y][x].value() {
+                modules.push_str(&format!("M{} {}h1v1h-1z", x + QUIET_ZONE, y + QUIET_ZONE));
+            }
+        }
+    }
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {edge} {edge}" shape-rendering="crispEdges"><rect width="{edge}" height="{edge}" fill="#fff"/><path d="{modules}" fill="#000"/></svg>"##
+    )
+}
+
 /// 没设名字时本机在 LocalSend 里叫什么：主机名，取不到时叫 Bennu。
 pub fn default_device_alias() -> String {
     let mut buffer = [0u8; 256];
@@ -677,6 +727,8 @@ mod tests {
         let image = qr_image("http://192.168.1.5:49152/abcdef");
         assert_eq!(image.edge, (code.size as u32 + 8) * 4);
         assert_eq!(image.rgba.len(), (image.edge * image.edge * 4) as usize);
+        let svg = qr_svg("http://192.168.1.5:49152/abcdef");
+        assert!(svg.contains(&format!("viewBox=\"0 0 {0} {0}\"", code.size + 8)));
     }
 
     // 普通 #[test] 没有 tokio 运行时：若身份检查晚于 spawn 任务，这里会直接 panic。
@@ -698,7 +750,9 @@ mod tests {
             favorites: Vec::new(),
         };
 
-        let error = LocalSendService::start(config).err().unwrap();
+        let error = LocalSendService::start(config, &Inbox::new().0)
+            .err()
+            .unwrap();
 
         assert!(
             matches!(error, LocalSendError::InvalidIdentity { .. }),

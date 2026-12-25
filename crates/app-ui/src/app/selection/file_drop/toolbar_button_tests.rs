@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::app::task_driving_tests::drive;
 use crate::config;
 use crate::model::{FileDropOrigin, FileDropTarget, InternalFileDragSnapshot};
 use crate::shortcuts::{ShortcutAction, ShortcutTarget};
+use crate::app::task_driving_tests::drive;
 
 #[tokio::test]
 async fn files_dropped_on_a_toolbar_button_are_what_it_acts_on_wherever_they_come_from() {
@@ -22,7 +22,6 @@ async fn files_dropped_on_a_toolbar_button_are_what_it_acts_on_wherever_they_com
 
     for origin in [
         FileDropOrigin::Internal(InternalFileDragSnapshot {
-            source_session_id: None,
             access: desktop_linux::FileAccess::Own,
             sources: dragged.clone(),
             bookmark_source: None,
@@ -39,7 +38,7 @@ async fn files_dropped_on_a_toolbar_button_are_what_it_acts_on_wherever_they_com
                 .tag_editor
                 .as_ref()
                 .map(|editor| editor.targets.clone()),
-            Some(vec![PathBuf::from(&report)])
+            Some([PathBuf::from(&report)].into())
         );
         assert!(browser.operation_queue.tasks().is_empty());
     }

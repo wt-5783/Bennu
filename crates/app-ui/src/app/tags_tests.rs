@@ -1,9 +1,8 @@
 use std::path::Path;
 
 use super::*;
+use crate::model::BrowserLocation;
 use crate::app::task_driving_tests::drive;
-use crate::context_menu_rows::{file_context_menu_rows, MenuRow, RowMark};
-use crate::model::{BrowserLocation, FileContextMenuExpansion};
 
 fn tag(name: &str, color: TagColor) -> Tag {
     Tag {
@@ -50,7 +49,7 @@ fn two_files() -> (tempfile::TempDir, PathBuf, PathBuf) {
 async fn browser_listing(directory: &Path) -> FileBrowser {
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
     browser.tab_mut().location = BrowserLocation::Directory(directory.to_path_buf());
-    browser.system_focused_window = Some(iced::window::Id::unique());
+    browser.system_focused_window = Some(bennu_ui_types::window::Id::unique());
     let load = browser.navigate_to(
         directory.to_path_buf(),
         crate::model::NavigationMode::RecordHistory,
@@ -62,10 +61,8 @@ async fn browser_listing(directory: &Path) -> FileBrowser {
 fn editor_over(files: Vec<Vec<Tag>>, known: Vec<Tag>) -> TagEditorState {
     let mut editor =
         TagEditorState::new(files.iter().map(|_| PathBuf::from("/x")).collect(), known);
-    editor.edited.accept_read(TargetTags {
-        files,
-        unavailable: 0,
-    });
+    let read = TargetTags::grouped(files.into_iter(), 0);
+    editor.edited.accept_read(read);
     editor
 }
 
@@ -151,10 +148,9 @@ async fn recoloring_a_row_changes_only_the_items_that_carry_it() {
     let (directory, first, second) = two_files();
     set_colors(&first, "工作\tred");
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
-    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(vec![
-        first.clone(),
-        second.clone(),
-    ])));
+    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(
+        [first.clone(), second.clone()].into(),
+    )));
     drive(&mut browser, opened).await;
     let red_work = tag("工作", TagColor::Red);
 
@@ -174,78 +170,6 @@ async fn recoloring_a_row_changes_only_the_items_that_carry_it() {
     drop(directory);
 }
 
-fn tag_members(browser: &FileBrowser) -> Vec<MenuRow> {
-    let Some(ContextMenuState::FileArea(menu)) = &browser.context_menu else {
-        panic!("the file menu is open");
-    };
-    let rows = file_context_menu_rows(
-        menu,
-        &browser.user_config.context_menus,
-        iced::keyboard::Modifiers::default(),
-        browser.user_config.file_grouping,
-    );
-    rows.into_iter()
-        .find(|row| row.expansion() == Some(FileContextMenuExpansion::Tags))
-        .expect("the menu has a Tags row")
-        .members()
-        .to_vec()
-}
-
-fn marks(members: &[MenuRow]) -> Vec<(String, RowMark)> {
-    members
-        .iter()
-        .filter(|row| row.dot.is_some())
-        .map(|row| (row.label.clone(), row.mark))
-        .collect()
-}
-
-/// 右键菜单里：部分有的标签是横杠，点一下两个都加上，写进文件自己的属性。菜单不关，勾马上跟着变、
-/// 行不挪位置，接着点别的标签也写进去；同一个再点一次就都去掉。
-#[tokio::test]
-async fn the_menu_marks_partial_tags_and_a_click_tags_every_selected_item() {
-    let (directory, first, second) = two_files();
-    let root = first.parent().unwrap().to_path_buf();
-    let mut browser = browser_listing(&root).await;
-    browser.known_tags = vec![gray("发票")];
-    browser.tab_mut().selected_paths.insert(first.clone());
-    browser.tab_mut().selected_paths.insert(second.clone());
-    let pane = browser.active_pane_id();
-
-    let opened = browser.update(Message::EntryRightClicked(pane, first.clone()));
-    drive(&mut browser, opened).await;
-
-    let members = tag_members(&browser);
-    assert_eq!(
-        marks(&members),
-        [
-            ("工作".to_owned(), RowMark::Mixed),
-            ("发票".to_owned(), RowMark::None)
-        ]
-    );
-    assert!(members.last().unwrap().label.contains("Edit Tags"));
-
-    let toggled = browser.update(members[0].press_message());
-    let invoice = browser.update(members[1].press_message());
-    drive(&mut browser, Task::batch([toggled, invoice])).await;
-
-    assert_eq!(
-        marks(&tag_members(&browser)),
-        [
-            ("工作".to_owned(), RowMark::Checked),
-            ("发票".to_owned(), RowMark::Checked)
-        ],
-        "the menu stays open and shows what was written"
-    );
-    assert_eq!(tags_on(&first), [gray("工作"), gray("发票")]);
-    assert_eq!(tags_on(&second), [gray("工作"), gray("发票")]);
-
-    let removed = browser.update(members[0].press_message());
-    drive(&mut browser, removed).await;
-    assert_eq!(tags_on(&first), [gray("发票")]);
-    assert_eq!(tags_on(&second), [gray("发票")]);
-    drop(directory);
-}
-
 /// 写到一半又来一批：等前一批写完再写，后一批读到的是前一批写完的样子，谁也不冲掉谁。
 #[tokio::test]
 async fn tag_writes_wait_for_the_one_before() {
@@ -254,10 +178,10 @@ async fn tag_writes_wait_for_the_one_before() {
 
     let started = browser
         .tag_writes
-        .write(vec![first.clone()], vec![TagEdit::Add(gray("发票"))]);
+        .write([first.clone()].into(), vec![TagEdit::Add(gray("发票"))]);
     let queued = browser
         .tag_writes
-        .write(vec![first.clone()], vec![TagEdit::Add(gray("合同"))]);
+        .write([first.clone()].into(), vec![TagEdit::Add(gray("合同"))]);
     assert_eq!(
         browser.tag_writes.waiting.len(),
         1,
@@ -276,9 +200,9 @@ async fn the_editor_writes_new_tags_with_their_colors() {
     let (directory, first, _) = two_files();
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
 
-    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(vec![
-        first.clone()
-    ])));
+    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(
+        [first.clone()].into(),
+    )));
     drive(&mut browser, opened).await;
     assert!(browser.tag_editor.as_ref().unwrap().shown().is_some());
 
@@ -299,9 +223,9 @@ async fn the_editor_writes_new_tags_with_their_colors() {
 async fn done_adds_the_tag_still_in_the_input() {
     let (directory, _, second) = two_files();
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
-    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(vec![
-        second.clone()
-    ])));
+    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(
+        [second.clone()].into(),
+    )));
     drive(&mut browser, opened).await;
 
     let too_long = "长".repeat(100);
@@ -372,7 +296,7 @@ async fn a_change_that_fails_says_why_per_reason() {
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
 
     let written = write_tags_command(
-        vec![first.clone(), missing],
+        [first.clone(), missing].into(),
         vec![TagEdit::Add(gray("发票"))],
     );
     drive(&mut browser, written).await;
@@ -430,7 +354,7 @@ fn ctrl_clicking_a_sidebar_tag_adds_it_to_the_search_and_takes_it_out_again() {
         drop(browser.update(Message::Tags(TagMessage::SidebarTagOpened(any_color(name)))));
     };
 
-    browser.keyboard_modifiers = iced::keyboard::Modifiers::CTRL;
+    browser.keyboard_modifiers = bennu_ui_types::keyboard::Modifiers::CTRL;
     open(&mut browser, "工作");
     assert_eq!(
         required(&browser),
@@ -445,7 +369,7 @@ fn ctrl_clicking_a_sidebar_tag_adds_it_to_the_search_and_takes_it_out_again() {
     open(&mut browser, "工作");
     assert_eq!(required(&browser), Some(vec![any_color("发票")]));
 
-    browser.keyboard_modifiers = iced::keyboard::Modifiers::default();
+    browser.keyboard_modifiers = bennu_ui_types::keyboard::Modifiers::default();
     open(&mut browser, "旅行");
     assert_eq!(required(&browser), Some(vec![any_color("旅行")]));
 }
@@ -522,13 +446,13 @@ async fn tags_are_read_once_the_view_stops_scrolling() {
     let root = first.parent().unwrap().to_path_buf();
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
     browser.tab_mut().location = BrowserLocation::Directory(root.clone());
-    browser.system_focused_window = Some(iced::window::Id::unique());
+    browser.system_focused_window = Some(bennu_ui_types::window::Id::unique());
     let pane = browser.active_pane_id();
     let moving = browser.update(Message::ListScrolled(
         pane,
         0.0,
-        iced::Rectangle::with_size(iced::Size::new(800.0, 600.0)),
-        bennu_theme::scroll_report::ScrollMotion::Moving,
+        bennu_ui_types::Rectangle::with_size(bennu_ui_types::Size::new(800.0, 600.0)),
+        tondo_ui::ScrollMotion::Moving,
     ));
     drive(&mut browser, moving).await;
     let load = browser.navigate_to(root.clone(), crate::model::NavigationMode::RecordHistory);
@@ -546,8 +470,8 @@ async fn tags_are_read_once_the_view_stops_scrolling() {
     let resting = browser.update(Message::ListScrolled(
         pane,
         0.0,
-        iced::Rectangle::with_size(iced::Size::new(800.0, 600.0)),
-        bennu_theme::scroll_report::ScrollMotion::Resting,
+        bennu_ui_types::Rectangle::with_size(bennu_ui_types::Size::new(800.0, 600.0)),
+        tondo_ui::ScrollMotion::Resting,
     ));
     drive(&mut browser, resting).await;
 
@@ -661,9 +585,9 @@ async fn a_new_tag_gets_the_color_picked_before_adding_it() {
     let (directory, first, _) = two_files();
     set_colors(&first, "工作\tred");
     let (mut browser, _) = FileBrowser::new(crate::config::default_user_config());
-    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(vec![
-        first.clone()
-    ])));
+    let opened = browser.update(Message::Tags(TagMessage::EditorRequested(
+        [first.clone()].into(),
+    )));
     drive(&mut browser, opened).await;
     let typing = |browser: &mut FileBrowser, text: &str| {
         drop(browser.update(Message::Tags(TagMessage::EditorInputChanged(
@@ -722,4 +646,40 @@ fn a_name_known_in_several_colors_takes_a_fresh_color_unless_a_suggestion_is_pic
     editor.add(blue_work.clone());
     assert_eq!(rows(&editor), [(blue_work, TagPresence::All)]);
     assert!(editor.input.is_empty());
+}
+
+/// 右键菜单一打开就去读选中项的标签：读到了「标签」里列出来，都有的打勾、部分有的打横杠；点一下写进文件。
+#[tokio::test]
+async fn the_menu_marks_the_tags_the_selection_has() {
+    use crate::context_menu_rows::{MenuRow, MenuRowKind, RowMark};
+
+    let (directory, first, second) = two_files();
+    let root = directory.path().canonicalize().unwrap();
+    let mut browser = browser_listing(&root).await;
+    let marks = |browser: &FileBrowser| -> Vec<(String, RowMark)> {
+        let rows = browser.list_menu_rows(None);
+        let marked = |row: &MenuRow| match &row.kind {
+            MenuRowKind::Toggle { mark, .. } => Some((row.label.clone(), *mark)),
+            MenuRowKind::Action(_) | MenuRowKind::Submenu { .. } => None,
+        };
+        rows.iter()
+            .flat_map(|row| row.members())
+            .filter_map(marked)
+            .collect()
+    };
+
+    for (selected, mark) in [
+        (vec![&first], RowMark::Checked),
+        (vec![&first, &second], RowMark::Mixed),
+    ] {
+        browser.select_operation_result_paths(selected.into_iter().cloned().collect());
+        let opened = browser.update(Message::FileMenuOpened);
+        drive(&mut browser, opened).await;
+        assert_eq!(marks(&browser), [("工作".to_owned(), mark)]);
+    }
+
+    let toggled = browser.update(Message::Tags(TagMessage::MenuTagToggled(gray("工作"))));
+    assert_eq!(marks(&browser), [("工作".to_owned(), RowMark::Checked)]);
+    drive(&mut browser, toggled).await;
+    assert_eq!(names_on(&second), ["工作"]);
 }

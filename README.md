@@ -43,7 +43,7 @@ Developed and tested mainly on Wayland.
 - **Safe with files you don't trust.** Images and similar files are decoded in a separate, locked-down process; external tools such as ffmpeg, poppler, LibreOffice, 7z, and git only reach the files they work on and can't go online.
 - **Copying and moving you can rely on.** Tasks run side by side, write to a temporary file and rename it at the end, and stop before starting when the target disk is too full. Pause, cancel, or retry failed ones; closing the window lets them finish in the background and notifies you.
 - **Tags and Git status.** Give files and folders colored tags and find them by tag in the sidebar; inside a Git repository, status shows right next to file names. Folders can also get a color, an emblem, and a cover picture.
-- **Everything from the keyboard.** Shortcuts are configurable, Vim keys are supported, F1 lists every shortcut, and typing a name (pinyin initials too) jumps to it. Alt+Space opens the super box; custom actions and Dolphin service menus go into the context menu, and rules can run them on new files automatically.
+- **Everything from the keyboard.** Shortcuts are configurable, Vim keys are supported, F1 lists every shortcut, and typing a name (pinyin works too) jumps to it. Alt+Space opens the super box; custom actions and Dolphin service menus go into the context menu, and rules can run them on new files automatically.
 - **Blends into the Linux desktop instead of reinventing it.** Supports GTK bookmarks, UDisks2 storage devices (including unlocking encrypted drives), SMB / WebDAV / SFTP / FTP / NFS network locations and local network browsing, opening folders as administrator, desktop themes, default apps, and terminal invocation, and can take over the system file chooser.
 - **Everyday details are yours to tune.** Hidden files, startup location, session restore, language, interface text size, terminal, GPU preference, file checksums, and keyboard shortcuts are all adjustable in Settings. The properties window supports directory statistics and permission changes.
 
@@ -147,7 +147,7 @@ Arch Linux is used as the example below. First install the Rust toolchain, build
 
 ```bash
 sudo pacman -S --needed base-devel git rust cargo pkgconf \
-  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland xdg-utils
+  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxcb libxkbcommon libxkbcommon-x11 wayland xdg-utils
 ```
 
 Clone the repository, build, and run:
@@ -208,17 +208,7 @@ Release packages do not install another D-Bus service file claiming the standard
 
 If an operation doesn't match your expectations, or doesn't work on a specific distribution or desktop environment, please open an [Issue](https://github.com/nsjsv/Bennu/issues). Reproduction steps, expected vs. actual results, and relevant logs make problems much easier to track down.
 
-Code changes are welcome via [Pull Request](https://github.com/nsjsv/Bennu/pulls).
-
-### A note on AI-assisted contributions
-
-If the code in your PR is primarily AI-generated, or heavily modified with AI assistance, add `[AI]` to the title:
-
-```text
-[AI] Fix file search refresh issue
-```
-
-When AI was used only for minor wording, research, or troubleshooting help, no tag is needed.
+Code changes are welcome via [Pull Request](https://github.com/nsjsv/Bennu/pulls). Please read [CONTRIBUTING](CONTRIBUTING.md) first. Code written with AI is welcome; just mark the title with `[AI]`.
 
 ## Support
 
@@ -232,4 +222,4 @@ This project is licensed under [GPL-3.0-or-later](LICENSE).
 
 Thanks to the [LinuxDo](https://linux.do/) community for discussion and feedback.
 
-File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT, see [its license](crates/bennu-theme/assets/icons/material/LICENSE.md)). Interface icons, and the monochrome file icons you can switch to in Settings, come from [Lucide](https://lucide.dev/) (ISC, see [its license](crates/bennu-theme/assets/icons/lucide/LICENSE.md)).
+File and folder icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT, see [its license](crates/bennu-theme/assets/icons/material/LICENSE.md)). Interface icons, and the monochrome file icons you can switch to in Settings, come from [Lucide](https://lucide.dev/) (ISC, see [its license](crates/bennu-theme/assets/icons/lucide/LICENSE.md)). The icons for verifying a LocalSend device come from [Material Icons](https://github.com/google/material-design-icons) (Apache 2.0, see [its license](crates/bennu-theme/assets/icons/verification/LICENSE.md)).

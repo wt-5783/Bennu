@@ -28,6 +28,10 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("In Progress", "进行中"),
     ("Preparing", "准备中"),
     ("Preparing · %1 scanned", "准备中 · 已扫描 %1 项"),
+    (
+        "Writing to disk, then removing the originals",
+        "正在写入磁盘，写完再删原来的",
+    ),
     // 任务队列
     ("Tasks", "任务"),
     ("Rename %1 to %2", "重命名 %1 为 %2"),
@@ -46,8 +50,6 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Undo to Here", "撤回到这里"),
     ("Nothing to undo", "没有可撤销的操作"),
     ("Show or Hide Tasks Panel", "显示 / 隐藏任务面板"),
-    ("1 task", "1 个任务"),
-    ("%1 tasks", "%1 个任务"),
     ("No tasks", "没有任务"),
     ("No items", "没有项目"),
     ("Clear Finished", "清除已结束"),

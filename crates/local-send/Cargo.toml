@@ -11,6 +11,7 @@ async_zip = { version = "0.0.19", features = ["deflate", "tokio"] }
 axum = "0.8"
 bennu-localization = { path = "../bennu-localization" }
 fast_qr = "0.14"
+file-core = { path = "../file-core" }
 futures-util = "0.3"
 getifaddrs = "0.6"
 libc = "0.2"
@@ -18,6 +19,7 @@ mime_guess = "2.0"
 parking_lot = "0.12"
 rand = "0.9"
 rcgen = "0.14"
+rustix.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 # 默认特性会引入 aws-lc-sys（C 构建）；与 reqwest 一样只用 ring。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

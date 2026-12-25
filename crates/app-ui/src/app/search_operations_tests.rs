@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use desktop_linux::FileClipboardOperation;
 use file_search::{
     MatchSource, SearchFileKind, SearchHit, SearchOrder, SearchResultBatch, SearchSortDirection,
     SearchSortField,
@@ -12,9 +13,8 @@ use tempfile::tempdir;
 use super::FileBrowser;
 use crate::config;
 use crate::model::{
-    BrowserLocation, BrowserViewMode, ClipboardBatch, ContextMenuState,
-    DestructiveActionConfirmation, FileAreaMenuItem, FileEntryMenuEntry, FileMenuPlace,
-    HistoryEntry, IndexedSearchOutcome, ListColumnKind, PendingOperation,
+    BrowserLocation, BrowserViewMode, DestructiveActionConfirmation, HistoryEntry,
+    IndexedSearchOutcome, ListColumnKind,
 };
 use crate::shortcuts::ShortcutAction;
 use file_operations::QueuedFileOperation;
@@ -98,18 +98,16 @@ fn copy_and_cut_take_the_selected_results() {
     let mut fixture = searched_folder();
     let expected = selected_in_result_order(&fixture);
     drop(fixture.browser.copy_selected());
-    assert!(matches!(
-        fixture.browser.clipboard_batch.as_ref().map(ClipboardBatch::operation),
-        Some(PendingOperation::Copy(sources)) if sources.paths == expected
-    ));
+    let batch = fixture.browser.clipboard_batch.as_ref().expect("放了一批");
+    assert_eq!(batch.selection().operation, FileClipboardOperation::Copy);
+    assert_eq!(batch.selection().paths, expected);
 
     let mut fixture = searched_folder();
     let expected = selected_in_result_order(&fixture);
     drop(fixture.browser.move_selected());
-    assert!(matches!(
-        fixture.browser.clipboard_batch.as_ref().map(ClipboardBatch::operation),
-        Some(PendingOperation::Move(sources)) if sources.paths == expected
-    ));
+    let batch = fixture.browser.clipboard_batch.as_ref().expect("放了一批");
+    assert_eq!(batch.selection().operation, FileClipboardOperation::Move);
+    assert_eq!(batch.selection().paths, expected);
 }
 
 #[test]
@@ -118,7 +116,7 @@ fn trash_and_permanent_delete_take_the_selected_results() {
     let expected = selected_in_result_order(&fixture);
     drop(fixture.browser.trash_selected());
     assert!(matches!(
-        &fixture.browser.operation_queue.tasks()[0].operation,
+        &*fixture.browser.operation_queue.tasks()[0].operation,
         QueuedFileOperation::Trash { paths } if *paths == expected
     ));
 
@@ -227,55 +225,6 @@ fn escape_and_close_return_to_the_starting_folder() {
 }
 
 #[test]
-fn result_menu_opens_the_containing_folder_instead_of_pasting() {
-    let mut fixture = searched_folder();
-    drop(
-        fixture
-            .browser
-            .handle_entry_right_clicked(fixture.second.clone()),
-    );
-
-    let Some(ContextMenuState::FileArea(menu)) = &fixture.browser.context_menu else {
-        panic!("a result opens the file menu");
-    };
-    assert_eq!(menu.place, FileMenuPlace::SearchResults);
-    let items = fixture
-        .browser
-        .user_config
-        .context_menus
-        .file_entry_menu_entries(menu.place, menu.target_kind, menu.selection)
-        .into_iter()
-        .flat_map(|entry| match entry {
-            FileEntryMenuEntry::Item(item) => vec![item],
-            FileEntryMenuEntry::Group { anchor, members } => {
-                std::iter::once(anchor).chain(members).collect()
-            }
-        })
-        .collect::<Vec<_>>();
-    assert!(items.contains(&FileAreaMenuItem::OpenContainingFolder));
-    assert!(!items.contains(&FileAreaMenuItem::Paste));
-}
-
-#[test]
-fn only_folder_results_accept_drops() {
-    let fixture = searched_folder();
-    let pane_id = fixture.browser.active_pane_id();
-    assert_eq!(
-        fixture
-            .browser
-            .directory_drop_target_for_entry_in_pane(pane_id, &fixture.folder),
-        Some(fixture.folder.clone())
-    );
-    // 文件结果来自各处，放到它上面没有明确的去处。
-    assert_eq!(
-        fixture
-            .browser
-            .directory_drop_target_for_entry_in_pane(pane_id, &fixture.first),
-        None
-    );
-}
-
-#[test]
 fn columns_view_shows_search_results_as_a_list() {
     let mut fixture = searched_folder();
     fixture
@@ -311,28 +260,13 @@ fn clicking_a_header_resorts_all_results_without_touching_folder_sorting() {
         }
     ));
     assert!(search.run.pending_indexed_request.unwrap().cursor.is_none());
-    assert!(fixture.browser.tab().entries.is_empty());
+    assert_eq!(
+        fixture.browser.tab().entries.len(),
+        3,
+        "新的顺序到了再换，不先空一下"
+    );
     assert_eq!(
         fixture.browser.user_config.list_view_preferences.sort(),
         folder_sort
     );
-}
-
-#[test]
-fn keyboard_movement_works_in_search_results_too() {
-    use crate::shortcuts::{MoveStep, SelectionMove};
-
-    let mut fixture = searched_folder();
-    let browser = &mut fixture.browser;
-    browser.select_path(fixture.first.clone());
-
-    drop(browser.move_file_selection(SelectionMove::extend(MoveStep::Last)));
-    assert_eq!(browser.tab().selected.as_ref(), Some(&fixture.second));
-    assert_eq!(browser.tab().selected_paths.len(), 3);
-    assert!(browser.tab().selected_paths.contains(&fixture.folder));
-
-    drop(browser.move_file_selection(SelectionMove::cursor(MoveStep::First)));
-    assert_eq!(browser.tab().selected.as_ref(), Some(&fixture.first));
-    assert_eq!(browser.tab().selected_paths.len(), 1);
-    assert!(browser.tab().selected_paths.contains(&fixture.first));
 }

@@ -170,15 +170,7 @@ pub async fn discover_directory_with_progress(
         };
         let entry = match file_type {
             Ok(file_type) => {
-                let kind = if file_type.is_dir() {
-                    FileKind::Directory
-                } else if file_type.is_file() {
-                    FileKind::File
-                } else if file_type.is_symlink() {
-                    FileKind::Symlink
-                } else {
-                    FileKind::Other
-                };
+                let kind = FileKind::of(file_type);
                 DiscoveredDirectoryEntry::new(entry_path, name, kind, is_hidden)
             }
             Err(source) => {
@@ -493,6 +485,13 @@ pub enum FileError {
         #[source]
         source: std::io::Error,
     },
+    /// 跨盘移动：内容拷完了，但没能真写到盘上。
+    #[error("could not finish writing to the disk at {path:?}: {source}; the originals were kept")]
+    Flush {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("could not delete {path:?}: {source}")]
     Delete {
         path: PathBuf,
@@ -502,12 +501,12 @@ pub enum FileError {
     #[error("could not move {path:?} to trash: {message}")]
     Trash { path: PathBuf, message: String },
     /// 这个位置用不了回收站（建不起合规的回收站、系统内部挂载等），什么都没动。
-    /// 调用方据此问用户要不要直接永久删除，同 Nautilus。
+    /// 调用方据此问用户要不要直接永久删除。
     #[error("{path:?} cannot be moved to Trash: {reason}")]
     TrashUnavailable { path: PathBuf, reason: String },
     #[error("could not watch {path:?}: {message}")]
     Watch { path: PathBuf, message: String },
-    #[error("could not create archive {path:?}: {message}")]
+    #[error("archive {path:?}: {message}")]
     Archive { path: PathBuf, message: String },
     #[error("could not convert {path:?}: {message}")]
     Convert { path: PathBuf, message: String },

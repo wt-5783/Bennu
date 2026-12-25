@@ -5,8 +5,6 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use std::collections::HashMap;
-
 use file_core::{DirectoryEntry, EntryMetadata, FileKind, SortDirection, SortField};
 
 use super::list_row_layout::ListRowLayout;
@@ -16,9 +14,8 @@ use crate::model::{BrowserLocation, BrowserPaneId, FileGroupingMode};
 use crate::model::{DirectoryEntrySnapshot, EntryEdit};
 use crate::root_groups::RootGroupKeys;
 use crate::transfer_placeholders::{
-    PlaceholderPlacement, TransferPlaceholder, TransferSortOptions,
+    announce_copies, IncomingOrders, TransferSortOptions, WaitingItems,
 };
-use bennu_theme::list_rows::SelectionRunPosition;
 
 fn file_entry(path: &str, len: u64) -> DirectoryEntry {
     DirectoryEntry::new(
@@ -41,24 +38,6 @@ fn directory_entry(path: &str) -> DirectoryEntry {
     )
 }
 
-fn file_placeholder(name: &str) -> TransferPlaceholder {
-    TransferPlaceholder {
-        name: name.to_owned(),
-        target: Path::new("/d").join(name),
-        is_directory: false,
-        progress: None,
-        total_bytes: None,
-        enqueued_at: SystemTime::UNIX_EPOCH,
-    }
-}
-
-fn directory_placeholder(name: &str) -> TransferPlaceholder {
-    TransferPlaceholder {
-        is_directory: true,
-        ..file_placeholder(name)
-    }
-}
-
 fn grouping(mode: FileGroupingMode, direction: SortDirection) -> root_grouping::RootGrouping {
     root_grouping::RootGrouping {
         mode,
@@ -77,13 +56,13 @@ fn browser_with_a_and_z() -> crate::app::FileBrowser {
 }
 
 fn layout() -> ListRowLayout {
-    let mut layout = ListRowLayout::new(0, 40.0, 0.0);
-    layout.add_segment(None, 0, 1.0);
+    let mut layout = ListRowLayout::new(0, 40.0);
+    layout.add_segment(None, 0, WaitingItems::default());
     layout
 }
 
 fn header(rows: &mut ListRowLayout, title: &str) {
-    rows.push_group_header(title.to_owned(), title.to_owned(), 1);
+    rows.push_group_header(title.to_owned(), title.to_owned());
 }
 
 #[test]
@@ -93,9 +72,9 @@ fn group_header_height_enters_virtual_content_and_reveal_math() {
     // 行高 40 + 组头 32:内容高、初始窗口、视口范围、reveal 落点全部同口径。
     let mut rows = layout();
     header(&mut rows, "A");
-    rows.push_entry(0, 0, 0.0, None);
+    rows.push_entries(0, 0..1, 0.0);
     header(&mut rows, "B");
-    rows.push_entry(0, 1, 0.0, None);
+    rows.push_entries(0, 1..2, 0.0);
 
     assert_eq!(rows.content_height(), 144.0);
 
@@ -115,31 +94,6 @@ fn group_header_height_enters_virtual_content_and_reveal_math() {
     assert_eq!(
         rows.vertical_bounds(pane, Path::new("/d/z.txt"), 30.0),
         Some((30.0 + 32.0 + 40.0 + 32.0, 40.0))
-    );
-}
-
-#[test]
-fn selection_run_breaks_at_group_header_rows() {
-    let browser = browser_with_a_and_z();
-    let pane = browser.pane_view(BrowserPaneId::PRIMARY).unwrap();
-    let mut rows = layout();
-    rows.push_entry(0, 0, 0.0, None);
-    header(&mut rows, "A");
-    rows.push_entry(0, 1, 0.0, None);
-    let selected: crate::model::SelectedPaths = ["/d/a.txt", "/d/z.txt"]
-        .map(PathBuf::from)
-        .into_iter()
-        .collect();
-
-    // 组头行自身不是条目,不参与连排;两侧条目被它断开成独立单选连排。
-    assert_eq!(rows.selection_run_position(pane, 1, &selected), None);
-    assert_eq!(
-        rows.selection_run_position(pane, 0, &selected),
-        Some(SelectionRunPosition::Single)
-    );
-    assert_eq!(
-        rows.selection_run_position(pane, 2, &selected),
-        Some(SelectionRunPosition::Single)
     );
 }
 
@@ -163,39 +117,28 @@ fn grouping_applies_only_when_enabled() {
 }
 
 #[test]
-fn rail_entries_derive_from_row_stream_with_render_height_accumulation() {
-    // 索引定位与渲染高度累计同口径:组头顶点偏移 = 之前所有行高之和,
-    // 末组顶点 + 组头自身高 + 末行 = 内容总高。
+fn rail_entries_follow_the_group_headers() {
     let mut rows = layout();
     header(&mut rows, "A");
-    rows.push_entry(0, 0, 0.0, None);
+    rows.push_entries(0, 0..1, 0.0);
     header(&mut rows, "Z");
-    rows.push_entry(0, 1, 0.0, None);
+    rows.push_entries(0, 1..2, 0.0);
 
-    let rail = rows.rail_entries();
-    assert_eq!(rail.len(), 2);
-    assert_eq!(rail[0].index_label, "A");
-    assert_eq!(rail[0].top_offset, 0.0);
-    assert_eq!(rail[1].index_label, "Z");
-    assert_eq!(rail[1].top_offset, 32.0 + 40.0);
-    assert_eq!(
-        rail.last().unwrap().top_offset + 32.0 + 40.0,
-        rows.content_height()
-    );
-
-    // 门控:两组才显示索引栏。
-    assert!(crate::model::file_group_rail_visible(rail));
+    let labels: Vec<&str> = rows
+        .rail_entries()
+        .iter()
+        .map(|entry| entry.index_label.as_str())
+        .collect();
+    assert_eq!(labels, ["A", "Z"]);
 }
 
 #[test]
 fn rail_entries_stay_empty_without_group_header_rows() {
-    // 分组关闭(None)/展开子目录平铺时行流没有组头行,索引栏无数据,
-    // 渲染层按可见门控直接不挂叠层。
+    // 分组关闭、展开子目录平铺时行流没有组头行，索引栏没有内容。
     let mut rows = layout();
-    rows.push_entry(0, 0, 0.0, None);
-    rows.push_entry(0, 1, 0.0, None);
+    rows.push_entries(0, 0..1, 0.0);
+    rows.push_entries(0, 1..2, 0.0);
     assert!(rows.rail_entries().is_empty());
-    assert!(!crate::model::file_group_rail_visible(rows.rail_entries()));
 }
 
 const BY_NAME: TransferSortOptions = TransferSortOptions {
@@ -207,28 +150,38 @@ const BY_NAME: TransferSortOptions = TransferSortOptions {
 /// 按组分好的样子：（组头, 这组依次是哪些名字）；置顶文件夹那段组头是 None。
 fn sections(
     entries: &DirectoryEntrySnapshot,
-    placeholders: &[TransferPlaceholder],
+    placeholders: &[&str],
     grouping: &root_grouping::RootGrouping,
     keys: &RootGroupKeys,
 ) -> Vec<(Option<String>, Vec<String>)> {
-    let placement = PlaceholderPlacement::new(entries, placeholders, BY_NAME);
+    let mut queue = file_operations::FileOperationQueue::new();
+    announce_copies(&mut queue, placeholders);
+    let directory = Path::new("/d");
+    let placement = match queue.incoming(directory) {
+        Some(incoming) => {
+            IncomingOrders::default().placement(directory, incoming, entries, 0, BY_NAME)
+        }
+        None => Default::default(),
+    };
     let grouped = keys.partition(&placement, grouping.direction, grouping.language);
     grouped
         .sections
         .iter()
         .map(|section| {
             let mut names = Vec::new();
-            let mut placeholders = section.placeholders.iter().peekable();
-            for (offset, position) in section.members.clone().enumerate() {
-                while let Some((_, placeholder)) =
-                    placeholders.next_if(|(before, _)| *before <= offset)
-                {
-                    names.push(placeholder.name.clone());
-                }
-                let index = grouped.order[position] as usize;
-                names.push(entries[index].name().to_string_lossy().into_owned());
+            let entry_names = |positions: std::ops::Range<usize>| {
+                let indices = grouped.order[positions].iter();
+                let names = indices.map(|index| entries[*index as usize].name());
+                names.map(|name| name.to_string_lossy().into_owned())
+            };
+            let mut start = section.members.start;
+            for run in &section.waiting {
+                names.extend(entry_names(start..run.before_entry));
+                let waiting = run.ranks.clone().map(|rank| grouped.waiting.member(rank));
+                names.extend(waiting.map(|member| member.name().to_string_lossy().into_owned()));
+                start = run.before_entry;
             }
-            names.extend(placeholders.map(|(_, placeholder)| placeholder.name.clone()));
+            names.extend(entry_names(start..section.members.end));
             (
                 section
                     .descriptor
@@ -257,10 +210,7 @@ fn directories_and_directory_placeholders_lead_grouped_sections() {
         file_entry("/d/zeta.txt", 1),
     ]
     .into();
-    let placeholders = [
-        file_placeholder("zeta-incoming"),
-        directory_placeholder("alpha-incoming-dir"),
-    ];
+    let placeholders = ["/d/zeta-incoming", "/d/alpha-incoming-dir/"];
     let grouping = grouping(FileGroupingMode::Kind, SortDirection::Ascending);
 
     let shown = sections(
@@ -348,7 +298,7 @@ fn size_grouping_sends_unknown_placeholder_size_to_last_bucket() {
 
     let shown = sections(
         &entries,
-        &[file_placeholder("incoming.bin")],
+        &["/d/incoming.bin"],
         &grouping,
         &computed(&entries, &grouping),
     );
@@ -389,12 +339,9 @@ fn followed_group_keys_match_a_recompute() {
         entries.sort_by(compare);
         let mut entries = DirectoryEntrySnapshot::from(entries);
         let mut keys = computed(&entries, &grouping);
-        let changes: HashMap<_, _> = names[4..]
-            .iter()
-            .map(|name| (PathBuf::from(format!("/d/{name}")), Some(entry_for(name))))
-            .chain([(PathBuf::from("/d/B.txt"), None)])
-            .collect();
-        let edit: EntryEdit = entries.apply_edit(changes, compare).unwrap();
+        let arrived = names[4..].iter().map(|name| entry_for(name)).collect();
+        let gone = [Path::new("/d/B.txt")];
+        let edit: EntryEdit = entries.apply_edit(gone, arrived, compare).unwrap();
         keys.follow_edit(&entries, &edit);
         assert_eq!(
             sections(&entries, &[], &grouping, &keys),

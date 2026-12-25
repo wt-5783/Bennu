@@ -1,11 +1,14 @@
 use std::path::{Path, PathBuf};
 
-use file_core::{available_conversion_encoders, ConversionEncoderAvailability, FileKind};
-use iced::Task;
+use crate::task::Task;
+use file_core::{
+    available_conversion_encoders, media_facts, ConversionEncoderAvailability, MediaFacts,
+};
 
 use super::FileBrowser;
 use crate::model::{
-    BrowserLocation, ConvertEdit, ConvertSource, ConvertState, ConvertibleMediaKind, Message,
+    BrowserLocation, ConvertEdit, ConvertPage, ConvertSource, ConvertState, ConvertibleMediaKind,
+    Message,
 };
 use file_operations::QueuedFileOperation;
 
@@ -17,6 +20,11 @@ pub(crate) enum ConvertMessage {
     Edit(ConvertEdit),
     OutputDirectoryBrowse,
     OutputDirectoryChosen(Result<Option<PathBuf>, String>),
+    /// 进高级页时读出来的：第一个视频、第一个声音文件。
+    SourcesProbed {
+        video: Option<MediaFacts>,
+        audio: Option<MediaFacts>,
+    },
     Submitted,
 }
 
@@ -32,9 +40,11 @@ impl FileBrowser {
                 }
                 Task::none()
             }
-            ConvertMessage::Edit(edit) => {
+            ConvertMessage::Edit(edit) => self.edit_convert(edit),
+            ConvertMessage::SourcesProbed { video, audio } => {
                 if let Some(state) = &mut self.convert {
-                    state.apply(edit);
+                    state.video_facts = video;
+                    state.audio_facts = audio;
                 }
                 Task::none()
             }
@@ -56,6 +66,25 @@ impl FileBrowser {
         }
     }
 
+    /// 预设的改动马上写进用户配置，不等点“转换”。
+    fn edit_convert(&mut self, edit: ConvertEdit) -> Task<Message> {
+        let Some(state) = &mut self.convert else {
+            return Task::none();
+        };
+        let entering_advanced = edit == ConvertEdit::Page(ConvertPage::Advanced);
+        state.apply(edit);
+        let probe = if entering_advanced {
+            probe_sources(state)
+        } else {
+            Task::none()
+        };
+        if state.presets == self.user_config.convert_presets {
+            return probe;
+        }
+        self.user_config.convert_presets = state.presets.clone();
+        Task::batch([probe, self.persist_user_preferences_command()])
+    }
+
     fn open_convert(&mut self) -> Task<Message> {
         if self.tab().location == BrowserLocation::Trash {
             return Task::none();
@@ -66,30 +95,21 @@ impl FileBrowser {
         )
     }
 
-    /// 菜单「转换格式」的出现条件：作用的那批里有对话框会收的文件。和 `open_convert` 用同一批路径、
-    /// 同一套分类，免得菜单给出一个点了没反应的入口。
-    pub(in crate::app) fn selection_has_convertible_file(&self) -> bool {
-        self.selected_paths_for_operation().iter().any(|path| {
-            may_be_convertible(path) && self.followed_entry_kind(path) != Some(FileKind::Directory)
-        })
-    }
-
     fn show_convert(&mut self, sources: Vec<ConvertSource>) -> Task<Message> {
-        let Some(state) = ConvertState::new(sources, &self.user_config.convert_defaults) else {
+        let Some(state) = ConvertState::new(
+            sources,
+            &self.user_config.convert_defaults,
+            &self.user_config.convert_presets,
+        ) else {
             return Task::none();
         };
 
-        self.context_menu = None;
         self.open_with = None;
         self.archive_creation = None;
         self.archive_extraction = None;
         self.shortcut_capture = None;
         self.operation_queue.close_panel();
-        self.cancel_file_drag_interaction();
-        self.sidebar_bookmark_drag = None;
-        self.sidebar_bookmark_drop_slot = None;
-        self.selection_marquee = None;
-        let _ = self.cancel_address_editing();
+        self.cancel_address_editing();
 
         self.convert = Some(state);
         Task::perform(available_conversion_encoders(), |encoders| {
@@ -114,6 +134,27 @@ impl FileBrowser {
         self.user_config.convert_defaults = remembered;
         Task::batch([enqueue, self.persist_user_preferences_command()])
     }
+}
+
+/// 读不到就留空：预览上写着要知道时长才算得出码率，转换时引擎自己再读并报错。
+fn probe_sources(state: &ConvertState) -> Task<Message> {
+    let first = |sources: Option<&crate::model::SourceGroup>| {
+        sources.map(|sources| sources.paths[0].clone())
+    };
+    let video = first(state.video.as_ref().map(|section| &section.sources));
+    let audio = first(state.audio.as_ref().map(|section| &section.sources));
+    Task::perform(
+        async move {
+            let read = |path: Option<PathBuf>| async move {
+                match path {
+                    Some(path) => media_facts(&path).await,
+                    None => None,
+                }
+            };
+            tokio::join!(read(video), read(audio))
+        },
+        |(video, audio)| Message::Convert(ConvertMessage::SourcesProbed { video, audio }),
+    )
 }
 
 /// 名字定不下来的视频后缀（`.ts`）要读开头内容，放到后台线程：网络挂载卡住也不冻界面。
@@ -154,8 +195,8 @@ enum ConvertibleByName {
     No,
 }
 
-fn convertible_by_name(path: &Path) -> ConvertibleByName {
-    match file_core::media_by_name(path) {
+fn convertible_by_name(media: file_core::MediaByName) -> ConvertibleByName {
+    match media {
         file_core::MediaByName::Image(file_core::ImageKind::Raster(
             file_core::RasterSource::Picture,
         )) => ConvertibleByName::Kind(ConvertibleMediaKind::Image),
@@ -168,7 +209,7 @@ fn convertible_by_name(path: &Path) -> ConvertibleByName {
 
 /// 对话框的转换源分类：名字定不下来的读内容定。
 fn convertible_media_kind(path: &Path) -> Option<ConvertibleMediaKind> {
-    match convertible_by_name(path) {
+    match convertible_by_name(file_core::media_by_name(path)) {
         ConvertibleByName::Kind(kind) => Some(kind),
         ConvertibleByName::VideoIfContentSays => {
             file_core::is_video_file(path).then_some(ConvertibleMediaKind::Video)
@@ -180,8 +221,8 @@ fn convertible_media_kind(path: &Path) -> Option<ConvertibleMediaKind> {
 /// 菜单用的分类：菜单在界面线程算，不能为每个选中项读盘（网络挂载会卡住界面），所以名字
 /// 可能是视频的（`.ts`）也算能转，由对话框读内容做最终决定。这是对话框分类的超集，
 /// 菜单不会漏掉对话框收的文件；代价只是单选一个 `.ts` 代码文件时菜单多给一项。
-fn may_be_convertible(path: &Path) -> bool {
-    !matches!(convertible_by_name(path), ConvertibleByName::No)
+pub(in crate::app) fn may_be_convertible(media: file_core::MediaByName) -> bool {
+    !matches!(convertible_by_name(media), ConvertibleByName::No)
 }
 
 #[cfg(test)]
@@ -269,7 +310,8 @@ mod tests {
             let dialog_accepts = !classify_convert_sources(vec![path.clone()])
                 .await
                 .is_empty();
-            assert_eq!(may_be_convertible(&path), dialog_accepts, "{name}");
+            let by_name = may_be_convertible(file_core::media_by_name(&path));
+            assert_eq!(by_name, dialog_accepts, "{name}");
         }
     }
 
@@ -278,7 +320,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temp dir");
         let code = directory.path().join("component.ts");
         std::fs::write(&code, "export const answer: number = 42;\n").expect("write code");
-        assert!(may_be_convertible(&code));
+        assert!(may_be_convertible(file_core::media_by_name(&code)));
         assert!(classify_convert_sources(vec![code]).await.is_empty());
     }
 }

@@ -1,13 +1,14 @@
-use file_core::{BatchRenameItem, DirectoryEntry, InvalidEntryName};
-use std::collections::{HashMap, HashSet};
+use file_core::{BatchRenameItem, InvalidEntryName};
 use std::fmt;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::PathBuf;
 
 mod preview;
 mod rule_options;
+mod state;
 mod transforms;
-use preview::build_batch_rename_preview;
+use preview::BatchRenameSource;
+pub(crate) use preview::{BatchRenamePreview, BatchRenameSources};
+pub(crate) use state::{BatchRenameState, ShownBatchRename};
 
 #[cfg(test)]
 mod name_validation_tests;
@@ -17,15 +18,20 @@ mod tests;
 #[derive(Debug, Clone)]
 pub(crate) enum BatchRenameMessage {
     OpenSelected,
-    AddRuleMenuToggled,
+    /// 后台读好了要改名的那些。
+    Opened(Result<Box<BatchRenameState>, BatchRenameSourceNameError>),
+    /// 后台照第几版算好的预览。
+    PreviewReady(u64, BatchRenamePreview),
+    /// 后台照应用时看到的写好的单子。
+    Planned(Vec<BatchRenameItem>),
     AddRuleSelected(BatchRenameRuleKind),
     RuleSelected(u64),
     RuleEnabledToggled(u64),
-    RuleMoved(u64, i32),
+    /// 拖着换顺序：第几条规则挪到了第几个。
+    RuleReordered(usize, usize),
     RuleRemoved(u64),
     SortModeSelected(BatchRenameSortMode),
     TemplateChanged(u64, String),
-    TemplateTokenMenuToggled(u64),
     TemplateTokenSelected(u64, BatchRenameTemplateToken),
     ExtensionModeSelected(u64, BatchRenameExtensionMode),
     ExtensionReplacementChanged(u64, String),
@@ -62,12 +68,12 @@ pub(crate) enum BatchRenameMessage {
     ListNamesChanged(u64, String),
     RegexPatternChanged(u64, String),
     RegexReplacementChanged(u64, String),
-    PreviewNameEditStarted(PathBuf),
+    /// 直接改看到的第几行的新名字。
+    PreviewNameEditStarted(usize),
     PreviewNameChanged(String),
     PreviewNameEditCommitted,
-    PreviewDragStarted(PathBuf),
-    PreviewDragEntered(PathBuf),
-    PreviewDragFinished,
+    /// 预览里拖着换顺序：看到的第几行挪到了第几行。
+    PreviewReordered(usize, usize),
     Apply,
     Cancel,
 }
@@ -173,13 +179,6 @@ impl BatchRenameRuleParams {
             BatchRenameRuleKind::List => Self::List(BatchRenameListRule::default()),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchRenameSource {
-    pub(crate) path: PathBuf,
-    pub(crate) source_name_text: String,
-    pub(crate) modified: Option<SystemTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,20 +426,6 @@ impl Default for BatchRenameTemplateRule {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchRenamePreview {
-    pub(crate) rows: Vec<BatchRenamePreviewRow>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BatchRenamePreviewRow {
-    pub(crate) source: PathBuf,
-    pub(crate) original_name: String,
-    pub(crate) target: PathBuf,
-    pub(crate) target_name: String,
-    pub(crate) status: BatchRenamePreviewStatus,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatchRenamePreviewStatus {
     Ready,
@@ -450,462 +435,6 @@ pub(crate) enum BatchRenamePreviewStatus {
     /// 名字本身不能用（空、`.`/`..`、含 `/` 或 NUL），与执行端 `validate_entry_name` 同一判定。
     InvalidName(InvalidEntryName),
     RuleError,
-}
-
-impl BatchRenameState {
-    pub(crate) fn new_with_existing_sources(
-        items: Vec<BatchRenameSource>,
-        existing_paths: HashSet<PathBuf>,
-    ) -> Option<Self> {
-        if items.len() < 2 {
-            return None;
-        }
-
-        let mut state = Self {
-            items,
-            rules: Vec::new(),
-            next_rule_id: 1,
-            selected_rule: None,
-            add_rule_menu_open: false,
-            sort: BatchRenameSortRule::default(),
-            manual_target_name_overrides: HashMap::new(),
-            editing_target_name_source: None,
-            editing_target_name_input: String::new(),
-            dragging_preview_source: None,
-            existing_paths,
-            preview: BatchRenamePreview { rows: Vec::new() },
-        };
-        state.rebuild_preview();
-        Some(state)
-    }
-
-    pub(crate) fn rebuild_preview(&mut self) {
-        self.preview = build_batch_rename_preview(self);
-    }
-
-    pub(crate) fn apply_update(&mut self, message: BatchRenameMessage) {
-        match message {
-            BatchRenameMessage::AddRuleMenuToggled => {
-                self.add_rule_menu_open = !self.add_rule_menu_open;
-            }
-            BatchRenameMessage::AddRuleSelected(kind) => self.add_rule(kind),
-            BatchRenameMessage::RuleSelected(id) => {
-                self.add_rule_menu_open = false;
-                self.selected_rule = Some(id);
-            }
-            BatchRenameMessage::RuleEnabledToggled(id) => {
-                if let Some(rule) = self.rule_mut(id) {
-                    rule.enabled = !rule.enabled;
-                }
-            }
-            BatchRenameMessage::RuleMoved(id, delta) => self.move_rule(id, delta),
-            BatchRenameMessage::RuleRemoved(id) => self.remove_rule(id),
-            BatchRenameMessage::SortModeSelected(mode) => self.sort.mode = mode,
-            BatchRenameMessage::TemplateChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Template(params)) = self.rule_params_mut(id) {
-                    params.template = value;
-                }
-            }
-            BatchRenameMessage::TemplateTokenMenuToggled(id) => {
-                if let Some(BatchRenameRuleParams::Template(params)) = self.rule_params_mut(id) {
-                    params.token_menu_open = !params.token_menu_open;
-                }
-            }
-            BatchRenameMessage::TemplateTokenSelected(id, token) => {
-                if let Some(BatchRenameRuleParams::Template(params)) = self.rule_params_mut(id) {
-                    params.template.push_str(&token.label());
-                    params.token_menu_open = false;
-                }
-            }
-            BatchRenameMessage::ExtensionModeSelected(id, mode) => {
-                if let Some(BatchRenameRuleParams::Extension(params)) = self.rule_params_mut(id) {
-                    params.mode = mode;
-                }
-            }
-            BatchRenameMessage::ExtensionReplacementChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Extension(params)) = self.rule_params_mut(id) {
-                    params.replacement = value;
-                }
-            }
-            BatchRenameMessage::SequencePrefixChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.prefix = value;
-                }
-            }
-            BatchRenameMessage::SequenceStartChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.start_input = value;
-                }
-            }
-            BatchRenameMessage::SequenceStepChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.step_input = value;
-                }
-            }
-            BatchRenameMessage::SequencePaddingChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.padding_input = value;
-                }
-            }
-            BatchRenameMessage::SequenceIncludeOriginalToggled(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.include_original_stem = value;
-                }
-            }
-            BatchRenameMessage::SequencePreserveExtensionToggled(id, value) => {
-                if let Some(BatchRenameRuleParams::Sequence(params)) = self.rule_params_mut(id) {
-                    params.preserve_extension = value;
-                }
-            }
-            BatchRenameMessage::ReplaceFindChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.find = value;
-                }
-            }
-            BatchRenameMessage::ReplaceWithChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.replacement = value;
-                }
-            }
-            BatchRenameMessage::ReplaceScopeSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.scope = value;
-                }
-            }
-            BatchRenameMessage::ReplaceRangeStartChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.range_start_input = value;
-                }
-            }
-            BatchRenameMessage::ReplaceRangeLengthChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.range_length_input = value;
-                }
-            }
-            BatchRenameMessage::ReplaceIgnoreCaseToggled(id, value) => {
-                if let Some(BatchRenameRuleParams::Replace(params)) = self.rule_params_mut(id) {
-                    params.ignore_case = value;
-                }
-            }
-            BatchRenameMessage::InsertTextChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Insert(params)) = self.rule_params_mut(id) {
-                    params.text = value;
-                }
-            }
-            BatchRenameMessage::InsertPositionChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Insert(params)) = self.rule_params_mut(id) {
-                    params.position_input = value;
-                }
-            }
-            BatchRenameMessage::InsertModeSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Insert(params)) = self.rule_params_mut(id) {
-                    params.mode = value;
-                }
-            }
-            BatchRenameMessage::InsertAnchorChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Insert(params)) = self.rule_params_mut(id) {
-                    params.anchor = value;
-                }
-            }
-            BatchRenameMessage::InsertIgnoreExtensionToggled(id, value) => {
-                if let Some(BatchRenameRuleParams::Insert(params)) = self.rule_params_mut(id) {
-                    params.ignore_extension = value;
-                }
-            }
-            BatchRenameMessage::SliceStartChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Slice(params)) = self.rule_params_mut(id) {
-                    params.start_input = value;
-                }
-            }
-            BatchRenameMessage::SliceLengthChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Slice(params)) = self.rule_params_mut(id) {
-                    params.length_input = value;
-                }
-            }
-            BatchRenameMessage::SliceModeSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Slice(params)) = self.rule_params_mut(id) {
-                    params.mode = value;
-                }
-            }
-            BatchRenameMessage::SliceAnchorChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Slice(params)) = self.rule_params_mut(id) {
-                    params.anchor = value;
-                }
-            }
-            BatchRenameMessage::CaseSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Case(params)) = self.rule_params_mut(id) {
-                    *params = value;
-                }
-            }
-            BatchRenameMessage::RandomModeSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Random(params)) = self.rule_params_mut(id) {
-                    params.mode = value;
-                }
-            }
-            BatchRenameMessage::RandomLengthChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Random(params)) = self.rule_params_mut(id) {
-                    params.length_input = value;
-                }
-            }
-            BatchRenameMessage::RandomAlphabetChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Random(params)) = self.rule_params_mut(id) {
-                    params.alphabet = value;
-                }
-            }
-            BatchRenameMessage::RemoveTextChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Remove(params)) = self.rule_params_mut(id) {
-                    params.text = value;
-                }
-            }
-            BatchRenameMessage::RemoveStartChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Remove(params)) = self.rule_params_mut(id) {
-                    params.start_input = value;
-                }
-            }
-            BatchRenameMessage::RemoveLengthChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Remove(params)) = self.rule_params_mut(id) {
-                    params.length_input = value;
-                }
-            }
-            BatchRenameMessage::RemoveModeSelected(id, value) => {
-                if let Some(BatchRenameRuleParams::Remove(params)) = self.rule_params_mut(id) {
-                    params.mode = value;
-                }
-            }
-            BatchRenameMessage::RemoveClassToggled(id, class, enabled) => {
-                if let Some(BatchRenameRuleParams::Remove(params)) = self.rule_params_mut(id) {
-                    if enabled {
-                        if !params.classes.contains(&class) {
-                            params.classes.push(class);
-                        }
-                    } else {
-                        params.classes.retain(|candidate| *candidate != class);
-                    }
-                }
-            }
-            BatchRenameMessage::ListNamesChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::List(params)) = self.rule_params_mut(id) {
-                    params.names = value;
-                }
-            }
-            BatchRenameMessage::RegexPatternChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Regex(params)) = self.rule_params_mut(id) {
-                    params.pattern = value;
-                }
-            }
-            BatchRenameMessage::RegexReplacementChanged(id, value) => {
-                if let Some(BatchRenameRuleParams::Regex(params)) = self.rule_params_mut(id) {
-                    params.replacement = value;
-                }
-            }
-            BatchRenameMessage::PreviewNameEditStarted(source) => {
-                self.start_preview_name_edit(source)
-            }
-            BatchRenameMessage::PreviewNameChanged(value) => self.update_preview_name_edit(value),
-            BatchRenameMessage::PreviewNameEditCommitted => self.finish_preview_name_edit(),
-            BatchRenameMessage::PreviewDragStarted(source) => self.start_preview_drag(source),
-            BatchRenameMessage::PreviewDragEntered(target) => {
-                self.reorder_dragging_preview_source(target)
-            }
-            BatchRenameMessage::PreviewDragFinished => self.finish_preview_drag(),
-            BatchRenameMessage::OpenSelected
-            | BatchRenameMessage::Apply
-            | BatchRenameMessage::Cancel => {}
-        }
-    }
-
-    fn add_rule(&mut self, kind: BatchRenameRuleKind) {
-        let id = self.next_rule_id;
-        self.next_rule_id += 1;
-        self.rules.push(BatchRenameRule {
-            id,
-            enabled: true,
-            params: BatchRenameRuleParams::default_for(kind),
-        });
-        self.selected_rule = Some(id);
-        self.add_rule_menu_open = false;
-    }
-
-    fn remove_rule(&mut self, id: u64) {
-        self.rules.retain(|rule| rule.id != id);
-        if self.selected_rule == Some(id) {
-            self.selected_rule = self.rules.last().map(|rule| rule.id);
-        }
-    }
-
-    fn move_rule(&mut self, id: u64, delta: i32) {
-        let Some(index) = self.rules.iter().position(|rule| rule.id == id) else {
-            return;
-        };
-        let Some(target) = index.checked_add_signed(delta as isize) else {
-            return;
-        };
-        if target >= self.rules.len() {
-            return;
-        }
-        self.rules.swap(index, target);
-    }
-
-    pub(crate) fn selected_rule(&self) -> Option<&BatchRenameRule> {
-        self.rules
-            .iter()
-            .find(|rule| Some(rule.id) == self.selected_rule)
-    }
-
-    fn rule_mut(&mut self, id: u64) -> Option<&mut BatchRenameRule> {
-        self.rules.iter_mut().find(|rule| rule.id == id)
-    }
-
-    fn rule_params_mut(&mut self, id: u64) -> Option<&mut BatchRenameRuleParams> {
-        self.rule_mut(id).map(|rule| &mut rule.params)
-    }
-
-    pub(crate) fn dragging_preview_source(&self) -> Option<&Path> {
-        self.dragging_preview_source.as_deref()
-    }
-
-    pub(crate) fn editing_target_name_source(&self) -> Option<&Path> {
-        self.editing_target_name_source.as_deref()
-    }
-
-    pub(crate) fn editing_target_name_input(&self) -> &str {
-        &self.editing_target_name_input
-    }
-
-    pub(crate) fn preview_target_name_for_source(&self, source: &Path) -> Option<&str> {
-        self.preview
-            .rows
-            .iter()
-            .find(|row| row.source == source)
-            .map(|row| row.target_name.as_str())
-    }
-
-    pub(crate) fn finish_preview_drag(&mut self) {
-        self.dragging_preview_source = None;
-    }
-
-    pub(crate) fn can_apply(&self) -> bool {
-        let has_problem = self.preview.rows.iter().any(|row| {
-            matches!(
-                row.status,
-                BatchRenamePreviewStatus::InvalidName(_)
-                    | BatchRenamePreviewStatus::DuplicateTarget
-                    | BatchRenamePreviewStatus::ExistingTarget
-                    | BatchRenamePreviewStatus::RuleError
-            )
-        });
-        let has_change = self
-            .preview
-            .rows
-            .iter()
-            .any(|row| row.status == BatchRenamePreviewStatus::Ready);
-        !has_problem && has_change
-    }
-
-    pub(crate) fn plan(&self) -> Option<Vec<BatchRenameItem>> {
-        self.can_apply().then(|| {
-            self.preview
-                .rows
-                .iter()
-                .map(|row| BatchRenameItem {
-                    from: row.source.clone(),
-                    to: row.target.clone(),
-                })
-                .collect()
-        })
-    }
-
-    fn start_preview_drag(&mut self, source: PathBuf) {
-        if self.items.iter().any(|item| item.path == source) {
-            self.dragging_preview_source = Some(source);
-        }
-    }
-
-    fn start_preview_name_edit(&mut self, source: PathBuf) {
-        let Some(target_name) = self
-            .preview_target_name_for_source(&source)
-            .map(ToOwned::to_owned)
-        else {
-            return;
-        };
-        self.editing_target_name_source = Some(source);
-        self.editing_target_name_input = target_name;
-    }
-
-    fn update_preview_name_edit(&mut self, value: String) {
-        let Some(source) = self.editing_target_name_source.clone() else {
-            return;
-        };
-        self.editing_target_name_input = value.clone();
-        self.manual_target_name_overrides.insert(source, value);
-    }
-
-    fn finish_preview_name_edit(&mut self) {
-        self.editing_target_name_source = None;
-        self.editing_target_name_input.clear();
-    }
-
-    pub(super) fn manual_target_name_override(&self, source: &Path) -> Option<&str> {
-        self.manual_target_name_overrides
-            .get(source)
-            .map(String::as_str)
-    }
-
-    fn reorder_dragging_preview_source(&mut self, target: PathBuf) {
-        let Some(source) = self.dragging_preview_source.as_ref() else {
-            return;
-        };
-        if *source == target {
-            return;
-        }
-
-        let Some(source_index) = self.items.iter().position(|item| item.path == *source) else {
-            self.dragging_preview_source = None;
-            return;
-        };
-        let Some(target_index) = self.items.iter().position(|item| item.path == target) else {
-            return;
-        };
-
-        let item = self.items.remove(source_index);
-        let insertion_index = target_index.min(self.items.len());
-        self.items.insert(insertion_index, item);
-        self.sort.mode = BatchRenameSortMode::SelectionOrder;
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct BatchRenameState {
-    pub(crate) items: Vec<BatchRenameSource>,
-    pub(crate) rules: Vec<BatchRenameRule>,
-    next_rule_id: u64,
-    pub(crate) selected_rule: Option<u64>,
-    pub(crate) add_rule_menu_open: bool,
-    pub(crate) sort: BatchRenameSortRule,
-    manual_target_name_overrides: HashMap<PathBuf, String>,
-    editing_target_name_source: Option<PathBuf>,
-    editing_target_name_input: String,
-    dragging_preview_source: Option<PathBuf>,
-    existing_paths: HashSet<PathBuf>,
-    pub(crate) preview: BatchRenamePreview,
-}
-
-impl BatchRenameSource {
-    pub(crate) fn try_from_entry(
-        entry: &DirectoryEntry,
-    ) -> Result<Self, BatchRenameSourceNameError> {
-        let source_name_text = entry
-            .name()
-            .to_str()
-            .ok_or_else(|| BatchRenameSourceNameError {
-                path: entry.path().to_path_buf(),
-            })?;
-        Ok(Self {
-            path: entry.path().to_path_buf(),
-            source_name_text: source_name_text.to_owned(),
-            modified: entry.metadata().modified,
-        })
-    }
 }
 
 impl fmt::Display for BatchRenameSourceNameError {
@@ -929,12 +458,4 @@ impl BatchRenamePreviewStatus {
             Self::RuleError => tr!("Rule error"),
         }
     }
-}
-
-pub(crate) fn same_parent(paths: &[PathBuf]) -> bool {
-    let mut parents = paths.iter().filter_map(|path| path.parent());
-    let Some(parent) = parents.next() else {
-        return false;
-    };
-    parents.all(|candidate| candidate == parent)
 }

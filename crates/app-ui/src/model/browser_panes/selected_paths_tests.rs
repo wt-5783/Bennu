@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use file_core::{DirectoryEntry, EntryMetadata, FileKind};
@@ -35,6 +35,23 @@ fn every_change_gets_a_new_revision_and_reading_does_not() {
     assert_eq!(selected.revision(), after_insert);
     selected.replace(HashSet::new());
     assert_ne!(selected.revision(), after_insert);
+}
+
+/// 跟着选中走的统计、菜单都按版本号判断要不要重算。
+#[test]
+fn choosing_what_is_already_chosen_changes_nothing() {
+    let entries = listing(&["a", "b", "c", "d"]);
+    let mut selected = SelectedPaths::default();
+    selected.replace_with(&[(entries.clone(), vec![0..2, 3..4])]);
+    let before = (selected.revision(), selected.mark());
+
+    selected.replace_with(&[(entries.clone(), vec![3..4, 0..2])]);
+    assert_eq!((selected.revision(), selected.mark()), before);
+
+    selected.replace_with(&[(entries.clone(), vec![0..2])]);
+    assert_ne!(selected.revision(), before.0);
+    assert!(selected.changes_since(before.1).is_none());
+    assert_eq!(selected.ranges_in(&entries), vec![0..2]);
 }
 
 #[test]
@@ -112,7 +129,7 @@ fn index_selection_behaves_like_path_selection() {
     assert!(!selected.contains_entry(&entries, 3));
     assert!(selected.remove(Path::new("/d/b")));
     assert!(!selected.contains(Path::new("/d/b")));
-    selected.deselect_indices(&entries, [0, 3]);
+    assert!(selected.remove(Path::new("/d/a")));
     assert_eq!(
         paths(&selected),
         HashSet::from(["/d/c", "/elsewhere/x"].map(PathBuf::from))
@@ -169,14 +186,7 @@ fn selection_follows_a_listing_edit() {
     let mut selected = SelectedPaths::default();
     selected.select_indices(&entries, 0..4);
     let edit = entries
-        .apply_edit(
-            HashMap::from([
-                (PathBuf::from("/d/a"), Some(file("a"))),
-                (PathBuf::from("/d/c"), None),
-                (PathBuf::from("/d/d"), Some(file("d"))),
-            ]),
-            compare,
-        )
+        .apply_edit([Path::new("/d/c")], vec![file("a"), file("d")], compare)
         .unwrap();
 
     selected.follow_edit(&entries, &edit);
@@ -334,4 +344,25 @@ fn selection_follows_a_reorder() {
         })
         .collect::<Vec<_>>();
     assert_eq!(indices, [1, 3]);
+}
+
+/// 列表要的「选中的几段」：整段选的跨字、满字都对，别的快照里选的、按路径记的也在。
+#[test]
+fn ranges_in_a_listing_cover_runs_across_words_and_paths_kept_elsewhere() {
+    let names: Vec<String> = (0..200).map(|index| format!("{index:03}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let entries = listing(&names);
+    let older = listing(&names[..10]);
+    let mut selected = SelectedPaths::default();
+    selected.select_indices(&entries, (3..140).chain([150, 199]));
+    selected.select_indices(&older, [5]);
+    selected.insert(PathBuf::from("/d/170"));
+    selected.insert(PathBuf::from("/elsewhere"));
+
+    let mut covered: Vec<usize> = selected.ranges_in(&entries).into_iter().flatten().collect();
+    covered.sort_unstable();
+    covered.dedup();
+
+    let expected: Vec<usize> = (3..140).chain([150, 170, 199]).collect();
+    assert_eq!(covered, expected);
 }

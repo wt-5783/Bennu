@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::config::FavoriteTransferDevice;
-use local_send::ServiceEvent;
+use local_send::ReceiveEvent;
 
 fn browser() -> FileBrowser {
     FileBrowser::new(crate::config::default_user_config()).0
@@ -23,8 +23,8 @@ fn sender(fingerprint: &str, protocol: &str) -> DeviceInfo {
 }
 
 fn receive(browser: &mut FileBrowser, device: DeviceInfo, text: &str) -> Task<Message> {
-    browser.handle_transfer_message(TransferMessage::ServiceEvent(
-        ServiceEvent::MessageReceived {
+    browser.handle_transfer_message(TransferMessage::ReceiveEvent(
+        ReceiveEvent::MessageReceived {
             device,
             text: text.to_owned(),
             lease: TextLease::default(),
@@ -66,6 +66,7 @@ fn a_favorite_is_named_by_its_favorite_name_but_a_plain_device_never_is() {
         address: None,
         device_type: None,
         added_at: String::new(),
+        hidden_in_sidebar: false,
     }];
 
     drop(receive(&mut browser, sender("F", "https"), "hi"));

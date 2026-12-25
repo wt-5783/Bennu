@@ -136,7 +136,7 @@ pub enum FileOperationOutcome {
 }
 
 /// 停下的任务带着 `partial_outcome`：停下前已经生效的那部分（什么都没做时为
-/// `NoHistory`），浏览路径按它迁移，普通任务按它记撤销历史（同 Nautilus）。
+/// `NoHistory`），浏览路径按它迁移，普通任务按它记撤销历史。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileOperationCompletion {
     Succeeded(FileOperationOutcome),
@@ -429,6 +429,11 @@ impl CompletedPathMigrations {
             .into_iter()
             .flatten()
             .map(|index| &self.migrations[*index])
+    }
+
+    /// 搬走的正是 `path` 自己（不是它的上级）的那条迁移。
+    pub fn migration_of(&self, path: &Path) -> Option<&CompletedPathMigration> {
+        self.by_source.get(path).map(|index| &self.migrations[*index])
     }
 
     /// 管着 `path` 的那条迁移：源是它自己或它最近的一级上级（嵌套搬动时里层的说了算）。

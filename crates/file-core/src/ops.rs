@@ -21,23 +21,33 @@ mod scripted_pacer;
 mod symbolic_links;
 pub use convert::{
     available_conversion_encoders, convert_file_with_controls, copy_without_photo_location,
-    image_long_edge, locate_media_tool, media_duration, AudioChannelSpec, AudioTargetFormat,
-    ConversionEncoderAvailability, ConversionQualityPreset, ConversionRequest, ConversionTarget,
-    ConvertedFile, ImageTargetFormat, MediaEdits, OutputLocation, PhotoLocationCopy, PhotoMetadata,
-    QualitySpec, ResizeSpec, TrimRange, VideoRotation, VideoSound, VideoTargetFormat,
+    image_long_edge, locate_media_tool, media_facts, preview_conversion, AudioChannelSpec,
+    AudioEncoder, AudioTargetFormat, Carry, ChromaSampling, ColorRange, ColorSpace,
+    ConversionEncoderAvailability, ConversionPreview, ConversionQualityPreset, ConversionRequest,
+    ConversionTarget, ConvertedFile, Crop, Deinterlace, Dimensions, EncodeTuning, ExtraArgs,
+    ExtraArgsError, FastStart, FilterStrength, Flip, FrameHandling, ImageCompression,
+    ImageTargetFormat, JpegScan, Loudness, MediaEdits, MediaFacts, OutputLocation, Passes, PhotoLocationCopy,
+    PhotoMetadata, QualitySpec, RateControl, ResizeSpec, Scaler, ToneMap, TrackChoice, TrimRange,
+    VideoEncoder, VideoEncoderTraits, VideoRotation, VideoSound, VideoTargetFormat,
 };
+mod entry_removal;
 mod rename_noreplace;
-pub(crate) use entry_moves::{move_without_replacing, SystemEntryFilesystem};
+pub(crate) use entry_moves::{
+    move_to_available_name, move_without_replacing, SystemEntryFilesystem,
+};
+pub use entry_removal::refuse_mounts_inside;
+pub(crate) use entry_removal::remove_entry_blocking;
 pub(crate) use rename_noreplace::NoReplaceRenameError;
 mod transfer_metadata;
+pub(crate) use transfer_metadata::carry_over_attributes_and_access;
 mod transfer_object;
 mod transfer_strategy;
 mod transfer_survey;
 pub use batch_rename::{batch_rename_paths, BatchRenameItem, CompletedBatchRename};
 pub use copy::{
     copy_path, copy_path_with_options, move_path_with_options, CopiedTarget, CopyProgress,
-    FileOperationControls, FileOperationRunState, FileTransferOptions, ProgressSender,
-    TransferConflictStrategy,
+    FileOperationControls, FileOperationRunState, FileTransferOptions, MovedSources,
+    ProgressSender, TransferConflictStrategy, WrittenFilesystems,
 };
 pub use entry_creation::{
     create_directory_at_available_name, create_empty_file_at_available_name,
@@ -47,7 +57,7 @@ pub use entry_gathering::{
     create_directory_tree, gather_entries_into_new_directory, restore_gathered_entries,
     CreatedDirectoryTree, EntryMove, EntryStepPacer, GatheredEntries, RestoredGatheredEntries,
 };
-pub use entry_moves::{rename_entry, LeftoverEntry, UnrestoredEntry};
+pub use entry_moves::{rename_entry, rename_to_free_name, LeftoverEntry, UnrestoredEntry};
 pub use metadata_loss::{
     MetadataKind, MetadataLossSample, MetadataLossSummary, METADATA_LOSS_SAMPLE_LIMIT,
 };
@@ -129,18 +139,10 @@ pub async fn create_file_with_contents(
 
 pub async fn delete_path_permanently(path: impl AsRef<Path>) -> Result<(), FileError> {
     let path = path.as_ref().to_path_buf();
-    let metadata = fs::symlink_metadata(&path)
-        .await
-        .map_err(|source| FileError::Delete {
-            path: path.clone(),
-            source,
-        })?;
-    let outcome = if metadata.file_type().is_dir() {
-        fs::remove_dir_all(&path).await
-    } else {
-        fs::remove_file(&path).await
-    };
-    outcome.map_err(|source| FileError::Delete { path, source })
+    run_blocking(move || {
+        remove_entry_blocking(&path).map_err(|source| FileError::Delete { path, source })
+    })
+    .await
 }
 
 /// 暂存位置（`.part`）里的路径换到它最终的位置；不在 `staged_root` 下的原样返回。

@@ -11,7 +11,7 @@ use super::{
     files_map, free_port, meta, post, prepared, remote_device, run_trusted_session,
     start_receiver_with, wait_for, wait_until_serving, TEST_TIMEOUT,
 };
-use crate::{AcceptPolicy, CancellationToken, LocalSendError, SendProgress, ServiceEvent};
+use crate::{AcceptPolicy, CancellationToken, LocalSendError, ReceiveEvent, SendProgress};
 
 fn two_files(dir: &tempfile::TempDir) -> Vec<std::path::PathBuf> {
     let first = dir.path().join("a.txt");
@@ -52,7 +52,7 @@ async fn send_progress_reports_each_file_start_and_the_whole_batch() {
     // 每个文件开始报一次 0，结束报一次满；整批 = 5 + 7 字节。
     assert_eq!(summary, [(0, 0, 12), (0, 5, 12), (1, 5, 12), (1, 12, 12)]);
     wait_for(&mut server.events, |event| {
-        matches!(event, ServiceEvent::ReceiveFinished { .. })
+        matches!(event, ReceiveEvent::ReceiveFinished { .. })
     })
     .await;
 }
@@ -81,9 +81,7 @@ async fn canceling_while_the_device_decides_withdraws_the_request() {
                 .await
         })
     };
-    let ServiceEvent::IncomingRequest { session_id, .. } =
-        server.delivery_after_discovery_lag().await
-    else {
+    let ReceiveEvent::IncomingRequest { session_id, .. } = server.next_event().await else {
         unreachable!()
     };
 
@@ -94,14 +92,11 @@ async fn canceling_while_the_device_decides_withdraws_the_request() {
         Err(LocalSendError::Canceled)
     ));
     // 接收端不用等 30 秒：确认弹窗马上收起。
-    let ServiceEvent::RequestRejected {
+    let ReceiveEvent::RequestRejected {
         session_id: withdrawn,
-    } = tokio::time::timeout(
-        Duration::from_secs(5),
-        server.delivery_after_discovery_lag(),
-    )
-    .await
-    .expect("the withdrawn request should be dropped at once")
+    } = tokio::time::timeout(Duration::from_secs(5), server.next_event())
+        .await
+        .expect("the withdrawn request should be dropped at once")
     else {
         unreachable!()
     };
@@ -216,7 +211,7 @@ async fn a_connection_dropped_mid_upload_fails_the_file_and_removes_what_arrived
         .send(Ok(axum::body::Bytes::from_static(b"abc")))
         .await
         .unwrap();
-    let partial = server._dir.path().join("partial.bin");
+    let partial = server._dir.path().join(".partial.bin.part");
     for _ in 0..100 {
         if std::fs::read(&partial).is_ok_and(|bytes| bytes == b"abc") {
             break;
@@ -230,8 +225,8 @@ async fn a_connection_dropped_mid_upload_fails_the_file_and_removes_what_arrived
         .unwrap();
     let _ = upload.await;
 
-    let ServiceEvent::ReceiveFinished { report, .. } = wait_for(&mut server.events, |event| {
-        matches!(event, ServiceEvent::ReceiveFinished { .. })
+    let ReceiveEvent::ReceiveFinished { report, .. } = wait_for(&mut server.events, |event| {
+        matches!(event, ReceiveEvent::ReceiveFinished { .. })
     })
     .await
     else {
@@ -275,7 +270,7 @@ async fn canceling_a_receive_keeps_finished_files_and_stops_the_one_being_writte
             .body(reqwest::Body::wrap_stream(stalled_body))
             .send(),
     );
-    let partial = server._dir.path().join("partial.bin");
+    let partial = server._dir.path().join(".partial.bin.part");
     for _ in 0..100 {
         if std::fs::read(&partial).is_ok_and(|bytes| bytes == b"abc") {
             break;
@@ -283,7 +278,14 @@ async fn canceling_a_receive_keeps_finished_files_and_stops_the_one_being_writte
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    assert!(server.state.sessions.end_session(&session.session_id).await);
+    assert!(
+        server
+            .state
+            .inbox
+            .sessions
+            .end_session(&session.session_id)
+            .await
+    );
 
     // 正在写的那个上传马上停下（回给对方的是错误，不是成功）。
     let response = tokio::time::timeout(TEST_TIMEOUT, stalled)
@@ -292,8 +294,8 @@ async fn canceling_a_receive_keeps_finished_files_and_stops_the_one_being_writte
         .unwrap()
         .unwrap();
     assert_eq!(response.status(), 409);
-    let ServiceEvent::ReceiveFinished { report, .. } = wait_for(&mut server.events, |event| {
-        matches!(event, ServiceEvent::ReceiveFinished { .. })
+    let ReceiveEvent::ReceiveFinished { report, .. } = wait_for(&mut server.events, |event| {
+        matches!(event, ReceiveEvent::ReceiveFinished { .. })
     })
     .await
     else {
@@ -336,9 +338,9 @@ async fn an_accepted_session_tells_who_sent_what_and_reports_progress_per_file()
         .unwrap();
     let session: crate::PrepareUploadResponse = response.json().await.unwrap();
 
-    let ServiceEvent::RequestAccepted { device, files, .. } =
+    let ReceiveEvent::RequestAccepted { device, files, .. } =
         wait_for(&mut server.events, |event| {
-            matches!(event, ServiceEvent::RequestAccepted { .. })
+            matches!(event, ReceiveEvent::RequestAccepted { .. })
         })
         .await
     else {
@@ -358,14 +360,61 @@ async fn an_accepted_session_tells_who_sent_what_and_reports_progress_per_file()
     .send()
     .await
     .unwrap();
-    let ServiceEvent::ReceiveProgress {
+    let ReceiveEvent::ReceiveProgress {
         file_id, received, ..
     } = wait_for(&mut server.events, |event| {
-        matches!(event, ServiceEvent::ReceiveProgress { .. })
+        matches!(event, ReceiveEvent::ReceiveProgress { .. })
     })
     .await
     else {
         unreachable!()
     };
     assert_eq!((file_id.as_str(), received), ("7", 5));
+}
+
+/// 不收新的以后：正在传的照常传完，还在等确认的、新来的都当场被拒；再收时和原来一样。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refusing_new_requests_lets_the_running_transfer_finish() {
+    let (mut server, session) = run_trusted_session(vec![("0", meta("0", "a.txt", 5))]).await;
+    server.favorites.send_replace(Vec::new());
+    let waiting = tokio::spawn(super::prepare_with(
+        server.sender.client.clone(),
+        server.base.clone(),
+        files_map(vec![("1", meta("1", "b.txt", 5))]),
+    ));
+    wait_for(&mut server.events, |event| {
+        matches!(event, ReceiveEvent::IncomingRequest { .. })
+    })
+    .await;
+
+    server.state.refuse_new_requests();
+
+    assert_eq!(waiting.await.unwrap().status(), 403);
+    let fresh = super::prepare(&server, files_map(vec![("2", meta("2", "c.txt", 5))])).await;
+    assert_eq!(fresh.status(), 403);
+    let upload = post(
+        &server,
+        &format!(
+            "/api/localsend/v2/upload?sessionId={}&fileId=0&token={}",
+            session.session_id, session.files["0"],
+        ),
+    )
+    .body("hello")
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(upload.status(), 200);
+    let finished = wait_for(&mut server.events, |event| {
+        matches!(event, ReceiveEvent::ReceiveFinished { .. })
+    })
+    .await;
+    let ReceiveEvent::ReceiveFinished { report, .. } = finished else {
+        unreachable!()
+    };
+    assert_eq!(report.saved_paths().len(), 1);
+
+    server.state.take_new_requests();
+    server.favor(&server.sender.fingerprint.clone());
+    let again = super::prepare(&server, files_map(vec![("3", meta("3", "d.txt", 5))])).await;
+    assert_eq!(again.status(), 201);
 }

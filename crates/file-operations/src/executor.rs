@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use file_core::{
@@ -8,7 +9,7 @@ use file_core::{
     create_empty_file_at_available_name, create_symbolic_links, delete_path_permanently,
     extract_archive_with_controls_and_progress, rename_entry, ArchiveCreationRequest,
     ArchiveExtractionRequest, ArchiveProgress, FileError, FileOperationControls,
-    SymbolicLinkRequest, TransferConflictStrategy, TrashRestoreEntry, TrashVerificationBatch,
+    SymbolicLinkRequest, TrashRestoreEntry, TrashVerificationBatch,
 };
 
 use crate::FileOperationProgressUpdate;
@@ -47,7 +48,7 @@ pub async fn run_file_operation(
         controls,
     } = task;
     let output = &events;
-    let result = match operation {
+    let result = match Arc::unwrap_or_clone(operation) {
         QueuedFileOperation::Rename { path, new_name } => {
             return run_queued_rename(path, new_name, controls, task_id, output).await;
         }
@@ -398,6 +399,9 @@ async fn run_queued_create_symbolic_links(
     Ok(FileOperationOutcome::NoHistory)
 }
 
+/// 一起放回收站的个数：再多也快不了多少，取消、暂停却要等这一批放完。
+const TRASHED_TOGETHER: usize = 64;
+
 async fn run_queued_trash(
     paths: Vec<PathBuf>,
     mut controls: FileOperationControls,
@@ -408,35 +412,43 @@ async fn run_queued_trash(
     let mut entries = Vec::new();
     let mut progress = ItemCountReporter::new(output, task_id);
     let mut untrashable = Vec::new();
-    for (index, path) in paths.into_iter().enumerate() {
+    let mut stopped = None;
+    for together in paths.chunks(TRASHED_TOGETHER) {
         let trashed = match controls.wait_until_running().await {
-            Ok(()) => file_core::trash_path(&path, controls.cancellation_token()).await,
-            Err(error) => Err(error),
+            Ok(()) => file_core::trash_paths(together, &controls.cancellation_token()).await,
+            Err(error) => vec![Err(error)],
         };
-        match trashed {
-            Ok(entry) => entries.push(entry),
-            Err(FileError::TrashUnavailable { reason, .. }) => {
-                tracing::warn!(
-                    target: "app_ui::file_operations",
-                    event = "trash_unavailable",
-                    path = %path.display(),
-                    %reason,
-                    "item cannot be moved to Trash; asking to delete it permanently"
-                );
-                untrashable.push(path);
-            }
-            // 取消也走这里：队列按"正在取消"把它记成已取消。已放入的照样能撤销。
-            Err(error) => {
-                return FileOperationCompletion::Failed {
-                    error: error.to_string(),
-                    partial_outcome: FileOperationOutcome::Trash {
-                        entries,
-                        untrashable,
-                    },
+        for (path, trashed) in together.iter().zip(trashed) {
+            match trashed {
+                Ok(entry) => entries.push(entry),
+                Err(FileError::TrashUnavailable { reason, .. }) => {
+                    tracing::warn!(
+                        target: "app_ui::file_operations",
+                        event = "trash_unavailable",
+                        path = %path.display(),
+                        %reason,
+                        "item cannot be moved to Trash; asking to delete it permanently"
+                    );
+                    untrashable.push(path.clone());
+                }
+                Err(error) => {
+                    stopped.get_or_insert(error);
                 }
             }
         }
-        progress.finished(index + 1, total).await;
+        // 取消也走这里：队列按"正在取消"把它记成已取消。已放入的照样能撤销。
+        if let Some(error) = stopped {
+            return FileOperationCompletion::Failed {
+                error: error.to_string(),
+                partial_outcome: FileOperationOutcome::Trash {
+                    entries,
+                    untrashable,
+                },
+            };
+        }
+        progress
+            .finished(entries.len() + untrashable.len(), total)
+            .await;
     }
 
     FileOperationCompletion::Succeeded(FileOperationOutcome::Trash {
@@ -461,7 +473,7 @@ async fn run_queued_restore(
             .await
             .map_err(|error| error.to_string())?;
         let restored_path = batch
-            .restore_entry(entry, TransferConflictStrategy::KeepBoth)
+            .restore_entry(entry)
             .await
             .map_err(|error| error.to_string())?;
         restored_paths.push(restored_path);

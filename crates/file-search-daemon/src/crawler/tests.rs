@@ -42,7 +42,7 @@ pub(super) fn expire_content_cooldowns(db_dir: &tempfile::TempDir) {
     Connection::open(db_dir.path().join("search.sqlite"))
         .unwrap()
         .execute(
-            "UPDATE file_stage_state SET content_cooldown_until_ms = 1
+            "UPDATE files SET content_cooldown_until_ms = 1
              WHERE content_cooldown_until_ms IS NOT NULL",
             [],
         )
@@ -393,6 +393,55 @@ async fn unchanged_files_are_skipped_on_second_pass() {
 }
 
 #[tokio::test]
+async fn restoring_an_unchanged_root_does_not_recrawl_its_subtree() {
+    let content = tempdir().unwrap();
+    let db_dir = tempdir().unwrap();
+    let nested = content.path().join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("kept.txt"), "kept needle").unwrap();
+
+    let writer = writer_in(&db_dir);
+    let first = SearchIndexer::new(Arc::clone(&writer), config_for(content.path()))
+        .rebuild()
+        .await
+        .unwrap();
+    assert_eq!(first.reindexed, 1);
+
+    let saved = content.path().with_file_name("saved-root");
+    fs::rename(content.path(), &saved).unwrap();
+    fs::create_dir(content.path()).unwrap();
+    let mut unavailable_config = config_for(content.path());
+    unavailable_config
+        .unavailable_roots
+        .push(content.path().to_path_buf());
+    let unavailable = SearchIndexer::new(Arc::clone(&writer), unavailable_config)
+        .rebuild()
+        .await
+        .unwrap();
+    assert_eq!(unavailable.scanned, 0);
+    assert_eq!(unavailable.database_mutations, 0);
+
+    fs::remove_dir(content.path()).unwrap();
+    fs::rename(&saved, content.path()).unwrap();
+    let restored = SearchIndexer::new(Arc::clone(&writer), config_for(content.path()))
+        .rebuild()
+        .await
+        .unwrap();
+    assert!(restored.directories_enumerated <= 1);
+    assert_eq!(restored.reindexed, 0);
+    assert_eq!(restored.content_reads, 0);
+
+    expire_content_cooldowns(&db_dir);
+    fs::write(nested.join("kept.txt"), "changed needle").unwrap();
+    let changed = SearchIndexer::new(writer, config_for(content.path()))
+        .rebuild()
+        .await
+        .unwrap();
+    assert_eq!(changed.reindexed, 1);
+    assert_eq!(changed.content_reads, 1);
+}
+
+#[tokio::test]
 async fn warm_start_enumerates_only_the_parent_of_an_offline_new_file() {
     let content = tempdir().unwrap();
     let db_dir = tempdir().unwrap();
@@ -534,7 +583,7 @@ async fn bulk_recovery_leaves_full_text_compaction_to_automerge() {
             .query_row(
                 "SELECT COUNT(DISTINCT segid) FROM file_search_fts_idx",
                 [],
-                |row| row.get::<_, u64>(0),
+                |row| row.get::<_, i64>(0),
             )
             .unwrap()
     };
@@ -727,6 +776,45 @@ async fn permission_ctime_change_hides_and_recovers_an_unchanged_file() {
         .hits;
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].path, path);
+}
+
+/// 文件夹有一阵子进不去（没权限、网盘断了）：里面的先藏着，进得去了逐个核对，没动过的直接露出来，不重读正文。
+#[tokio::test]
+async fn files_of_a_folder_that_opens_again_come_back_without_being_read() {
+    let content = tempdir().unwrap();
+    let db_dir = tempdir().unwrap();
+    let folder = content.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("kept.txt"), "folder needle").unwrap();
+    fs::write(folder.join("edited.txt"), "folder needle").unwrap();
+
+    let writer = writer_in(&db_dir);
+    let indexer = SearchIndexer::new(Arc::clone(&writer), config_for(content.path()));
+    indexer.rebuild().await.unwrap();
+    expire_content_cooldowns(&db_dir);
+    let reader = SearchDatabase::open_read_only(&db_dir.path().join("search.sqlite")).unwrap();
+    let hits = |terms: &str| {
+        reader
+            .search(&SearchQuery::global(1, terms), &QueryState::default())
+            .unwrap()
+            .hits
+            .len()
+    };
+    assert_eq!(hits("needle"), 2);
+
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o0)).unwrap();
+    indexer.rebuild_paths(vec![folder.clone()]).await.unwrap();
+    assert_eq!(hits("needle"), 0);
+
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(folder.join("edited.txt"), "another sentence").unwrap();
+    let recovered = indexer.rebuild_paths(vec![folder]).await.unwrap();
+
+    assert_eq!(recovered.content_reads, 1);
+    assert_eq!(hits("needle"), 1);
+    assert_eq!(hits("sentence"), 1);
+    let settled = indexer.rebuild().await.unwrap();
+    assert_eq!(settled.database_mutations, 0);
 }
 
 #[tokio::test]

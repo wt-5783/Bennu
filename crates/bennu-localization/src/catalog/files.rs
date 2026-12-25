@@ -26,8 +26,16 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Dropped Text", "拖进来的文字"),
     ("Dropped File", "拖进来的文件"),
     (
-        "Dropped content can't be saved into a folder opened as administrator.",
-        "拖进来的内容不能直接存进以管理员身份打开的文件夹。",
+        "What was dropped can't be put here.",
+        "拖进来的东西放不到这里。",
+    ),
+    (
+        "What was dropped is too large to save.",
+        "拖进来的东西太大，存不下来。",
+    ),
+    (
+        "Couldn't read what was dropped: %1",
+        "读不了拖进来的东西：%1",
     ),
     // 以管理员身份打开
     ("Open as Administrator", "以管理员身份打开"),
@@ -78,7 +86,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ),
     (
         "The user name or password was not accepted.",
-        "用户名或密码不对。"
+        "用户名或密码不对。",
     ),
     ("Add Network Connection", "添加网络连接"),
     ("Edit Network Connection", "编辑网络连接"),
@@ -183,6 +191,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Convert Format...", "转换格式..."),
     ("File Checksum...", "计算文件校验..."),
     ("Batch Rename...", "批量重命名..."),
+    ("Edit Launcher...", "编辑启动器..."),
     ("New...", "新建..."),
     ("New Folder with Selection", "用选中项新建文件夹"),
     ("Open Terminal Here", "在此处打开终端"),
@@ -203,6 +212,16 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Network menu", "网络菜单"),
     ("Required", "必需"),
     ("No device actions available", "没有可用的设备操作"),
+    // 排序
+    ("Sort By", "排序方式"),
+    ("Ascending", "升序"),
+    ("Descending", "降序"),
+    ("Use Default Sort", "用默认排序"),
+    ("Failed to save the sort order: %1", "没能保存排序方式：%1"),
+    (
+        "Could not read the saved sort orders: %1",
+        "读不出保存的排序方式：%1",
+    ),
     // 分组
     ("Group By", "分组方式"),
     ("None", "无分组"),
@@ -284,6 +303,36 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("No applications found", "没有找到程序"),
     ("Run command: %1", "运行命令：%1"),
     ("Run the command in a terminal", "在终端里运行命令"),
+    // 编辑启动器（.desktop）
+    ("Edit Launcher", "编辑启动器"),
+    ("Description", "说明"),
+    ("Icon", "图标"),
+    ("Working Folder", "工作文件夹"),
+    ("Run in a terminal", "在终端里运行"),
+    ("Web Address", "网址"),
+    ("Choose an Icon", "选择图标"),
+    (
+        "This launcher belongs to the system. Your changes are saved in a copy of your own in %1.",
+        "这是系统的启动器，改动会在 %1 里存成你自己的一份。",
+    ),
+    ("Enter the command to run.", "请输入要运行的命令。"),
+    ("The command can't be run: %1", "这条命令没法运行：%1"),
+    (
+        "Enter a full address, like https://example.com",
+        "请输入完整的网址，比如 https://example.com",
+    ),
+    (
+        "“%1” is not a readable launcher: %2",
+        "读不懂启动器“%1”：%2",
+    ),
+    (
+        "“%1” starts neither a program nor a web address (type %2)",
+        "“%1”既不启动程序也不打开网址（类型 %2），没法在这里编辑",
+    ),
+    (
+        "“%1” has a name that can't be written in a launcher",
+        "“%1”的名字没法写进启动器",
+    ),
     ("Set as default application", "设为默认程序"),
     ("%1 (default)", "%1（默认）"),
     // 标签
@@ -292,13 +341,20 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Style", "样式"),
     ("Color", "颜色"),
     ("Emblem", "小图标"),
+    ("No emblem", "无"),
     ("Cover", "封面"),
     ("No cover", "没有封面"),
     ("Choose...", "选择…"),
     ("Reset style", "恢复默认样式"),
     ("Choose a cover picture", "选一张封面图"),
-    ("This location can't store a folder style", "这里存不了文件夹样式"),
-    ("No permission to change this folder", "没有权限改这个文件夹"),
+    (
+        "This location can't store a folder style",
+        "这里存不了文件夹样式",
+    ),
+    (
+        "No permission to change this folder",
+        "没有权限改这个文件夹",
+    ),
     (
         "The file system has no room left for this folder's attributes",
         "文件系统给这个文件夹的扩展属性的空间不够了",
@@ -344,4 +400,16 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Done", "完成"),
     ("Edit...", "编辑..."),
     ("%1 tags", "%1 个标签"),
+    ("Shelf", "书架"),
+    ("Drop in", "放到书架"),
+    ("Copy Here", "复制到这里"),
+    ("Move Here", "移动到这里"),
+    (
+        "Drag files here to keep them at hand, then go to another folder and take them all out at once.",
+        "把文件拖到这里先放着，去别的文件夹，再一起拿出来。",
+    ),
+    (
+        "Couldn't put %1 of the files on the shelf. %2: %3",
+        "有 %1 个文件没放上书架。%2：%3",
+    ),
 ];

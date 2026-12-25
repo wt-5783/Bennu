@@ -1,5 +1,5 @@
-use iced::Task;
-use std::collections::HashMap;
+use crate::task::{Task, UiTask};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,10 @@ use super::task_end::TaskOwner;
 use super::FileBrowser;
 use crate::commands::file_operation_driver_task;
 use crate::model::{
-    BrowserLocation, BrowserViewMode, CreatedEntryAfter, DestructiveActionConfirmation,
-    IconGridExpansionMigration, Message, NavigationMode,
+    BatchRenameMessage, BrowserLocation, BrowserViewMode, CreatedEntryAfter,
+    DestructiveActionConfirmation, Message, NavigationMode,
 };
-use crate::operation_history::TaskEnd;
-use crate::view::rename_input_id;
+use crate::ui_request::{TextSelection, UiRequest};
 use file_operations::{FileOperationFinish, QueuedFileOperation};
 
 /// 完成后自动进入重命名的入口跟随执行结果的真实路径:执行器按唯一名
@@ -53,24 +52,6 @@ impl RenameInputHistory {
         self.redo_values.clear();
     }
 
-    fn undo(&mut self, current_value: &mut String) {
-        let Some(previous_value) = self.undo_values.pop() else {
-            return;
-        };
-
-        self.redo_values
-            .push(std::mem::replace(current_value, previous_value));
-    }
-
-    fn redo(&mut self, current_value: &mut String) {
-        let Some(next_value) = self.redo_values.pop() else {
-            return;
-        };
-
-        self.undo_values
-            .push(std::mem::replace(current_value, next_value));
-    }
-
     fn reset(&mut self) {
         self.undo_values.clear();
         self.redo_values.clear();
@@ -79,24 +60,22 @@ impl RenameInputHistory {
 
 pub(super) fn queue_finish_from_completion(
     completion: &FileOperationCompletion,
-) -> FileOperationFinish {
+) -> FileOperationFinish<'_> {
     match completion {
         FileOperationCompletion::Succeeded(outcome) => {
             match outcome.completion_warning(bennu_localization::current_language()) {
-                Some(warning) => {
-                    FileOperationFinish::SucceededWithWarning(warning, outcome.clone())
-                }
-                None => FileOperationFinish::Succeeded(outcome.clone()),
+                Some(warning) => FileOperationFinish::SucceededWithWarning(warning, outcome),
+                None => FileOperationFinish::Succeeded(outcome),
             }
         }
         FileOperationCompletion::Canceled(_) => FileOperationFinish::Canceled,
         FileOperationCompletion::Failed {
             error,
             partial_outcome,
-        } => FileOperationFinish::Failed(error.clone(), partial_outcome.clone()),
+        } => FileOperationFinish::Failed(error.clone(), partial_outcome),
         FileOperationCompletion::RenameRejected { reason, .. } => FileOperationFinish::Failed(
             reason.message(bennu_localization::current_language()),
-            FileOperationOutcome::NoHistory,
+            &FileOperationOutcome::NoHistory,
         ),
     }
 }
@@ -216,10 +195,10 @@ impl FileBrowser {
         let Some(terminal_status) = self.operation_queue.finish(task_id, queue_outcome) else {
             return Task::none();
         };
+        self.incoming_orders.forget_finished(&self.operation_queue);
 
         let completed_successfully = matches!(completion, FileOperationCompletion::Succeeded(_));
-        let owner = self.task_owner(task_id);
-        let user_task = owner == TaskOwner::User;
+        let user_task = self.task_owner(task_id) == TaskOwner::User;
         let created_path = (completed_successfully && user_task)
             .then(|| match &completion {
                 FileOperationCompletion::Succeeded(outcome) => outcome_created_path(outcome),
@@ -230,7 +209,7 @@ impl FileBrowser {
         // 入队前定下的收尾动作(进入/新标签进入/只选中)替代默认的重命名态;
         // 历史重放和动作不消费收尾意图;创建失败时丢弃,避免遗留到无关操作。
         let mut tasks: Vec<Task<Message>> = Vec::new();
-        let creates_entry = completed_operation.as_ref().is_some_and(|operation| {
+        let creates_entry = completed_operation.as_deref().is_some_and(|operation| {
             matches!(
                 operation,
                 QueuedFileOperation::CreateDirectory { .. }
@@ -266,10 +245,10 @@ impl FileBrowser {
             }
         }
 
-        // 复制副本对齐 Finder:成功后整批选中新副本(撤销重放不抢焦点)。
+        // 复制副本成功后整批选中新副本(撤销重放不抢焦点)。
         if user_task
             && completed_operation
-                .as_ref()
+                .as_deref()
                 .is_some_and(QueuedFileOperation::selects_completed_copies)
         {
             if let FileOperationCompletion::Succeeded(FileOperationOutcome::Copy {
@@ -286,16 +265,14 @@ impl FileBrowser {
             }
         }
 
-        // 动作里的各步不发自己的通知，整个动作结束时由动作发。
-        let desktop_notification_task = match completed_operation.as_ref() {
-            Some(_) if owner == TaskOwner::Action => Task::none(),
+        let desktop_notification_task = match completed_operation.as_deref() {
             Some(operation) => {
-                self.file_operation_notification_command(operation, terminal_status, &completion)
+                self.finished_task_notification(task_id, operation, terminal_status, &completion)
             }
             None => Task::none(),
         };
-        // 删掉后从目录里消失的路径。放不进回收站的还在原地，同 Nautilus 问要不要永久删除。
-        let removed_file_paths = match (completed_operation.as_ref(), &completion) {
+        // 删掉后从目录里消失的路径。放不进回收站的还在原地，问要不要永久删除。
+        let removed_file_paths = match (completed_operation.as_deref(), &completion) {
             (
                 Some(QueuedFileOperation::Trash { paths }),
                 FileOperationCompletion::Succeeded(FileOperationOutcome::Trash {
@@ -309,10 +286,11 @@ impl FileBrowser {
                         },
                     );
                 }
+                let kept = untrashable.iter().collect::<HashSet<_>>();
                 Some(
                     paths
                         .iter()
-                        .filter(|path| !untrashable.contains(path))
+                        .filter(|path| !kept.contains(path))
                         .cloned()
                         .collect::<Vec<_>>(),
                 )
@@ -325,7 +303,7 @@ impl FileBrowser {
         };
         let deletion_focus_task = if completed_successfully {
             self.focus_after_file_operation_removal(
-                completed_operation.as_ref(),
+                completed_operation.as_deref(),
                 removed_file_paths.as_deref(),
             )
         } else {
@@ -335,35 +313,12 @@ impl FileBrowser {
         let path_migration_task = self.migrate_paths_after_file_operation(&completion);
         let search_removal_task = match &removed_file_paths {
             Some(removed_paths) => {
-                self.reconcile_icon_grid_removed_paths(removed_paths);
+                self.shelf.forget_removed(removed_paths);
                 self.remove_deleted_search_results(removed_paths)
             }
             None => Task::none(),
         };
-        let rejected_rename_reason = match &completion {
-            FileOperationCompletion::RenameRejected { reason, .. } => {
-                reason.message(self.active_language())
-            }
-            _ => String::new(),
-        };
-        let end = match &completion {
-            FileOperationCompletion::Succeeded(outcome) => TaskEnd::Completed(outcome),
-            FileOperationCompletion::Canceled(partial_outcome) => {
-                TaskEnd::Canceled(partial_outcome)
-            }
-            FileOperationCompletion::Failed {
-                error,
-                partial_outcome,
-            } => TaskEnd::Failed {
-                partial: partial_outcome,
-                error,
-            },
-            FileOperationCompletion::RenameRejected { .. } => TaskEnd::Failed {
-                partial: &FileOperationOutcome::NoHistory,
-                error: &rejected_rename_reason,
-            },
-        };
-        tasks.push(self.accept_task_end(task_id, end));
+        tasks.push(self.accept_finished_task(task_id, &completion));
         // 原因已由 queue_finish_from_completion 写进任务行，这是文件操作错误的
         // 归属位置。撤销/重做的新名字来自历史而不是输入框，没有可以接着改的输入。
         if let FileOperationCompletion::RenameRejected {
@@ -377,7 +332,7 @@ impl FileBrowser {
             }
         }
 
-        let pane_reload_task = if let Some(operation) = completed_operation.as_ref() {
+        let pane_reload_task = if let Some(operation) = completed_operation.as_deref() {
             self.invalidate_list_directory_summaries_for_file_operation(operation);
             self.finish_refresh_task_for_operation(operation, completed_successfully)
         } else {
@@ -388,7 +343,7 @@ impl FileBrowser {
         // 挂起期间回收站可能被本批任务改了很多条;终结时若仍有别的批次在跑,
         // 这次补刷会被挂起逻辑再次拦下并重新记脏,最后一个批次结束后刷到终态。
         let trash_batch_rescan_task = if completed_operation
-            .as_ref()
+            .as_deref()
             .is_some_and(|op| op.changes_trash())
             && self.trash_batch_rescan_pending
         {
@@ -430,21 +385,9 @@ impl FileBrowser {
             return Task::none();
         }
 
-        self.cancel_file_drag_interaction();
-        self.cancel_expansion_follow_plans();
-
-        let invalidate_icon_grid_expansion =
-            self.icon_grid_expansion.as_mut().is_some_and(|state| {
-                state.migrate_completed_paths(migrations) == IconGridExpansionMigration::Invalidated
-            });
-        if invalidate_icon_grid_expansion {
-            self.clear_icon_grid_expansion();
-        }
-
         for pane in &mut self.panes {
             pane.migrate_completed_paths(migrations);
         }
-        self.entries_replaced();
         self.column_return_targets = self
             .column_return_targets
             .drain()
@@ -455,6 +398,7 @@ impl FileBrowser {
                 )
             })
             .collect();
+        self.shelf.follow(migrations);
         if let Some(path) = &mut self.pending_created_entry_rename {
             *path = path_after_completed_migrations(path, migrations);
         }
@@ -468,7 +412,8 @@ impl FileBrowser {
         }
 
         self.follow_terminal_panel_directory();
-        self.clamp_visible_pane_viewports()
+        self.clamp_visible_pane_viewports();
+        Task::none()
     }
 
     pub(super) fn commit_rename(&mut self) -> Task<Message> {
@@ -500,7 +445,6 @@ impl FileBrowser {
         }
 
         self.renaming = None;
-        self.context_menu = None;
         let new_name = name.into();
         let administrator = self.tab().location.administrator_directory().is_some();
         self.enqueue_file_operation(if administrator {
@@ -545,7 +489,6 @@ impl FileBrowser {
         if self.renaming.is_some() || self.entry_for_path(path).is_none() {
             return Task::none();
         }
-        self.context_menu = None;
         self.select_path(path.to_path_buf());
         self.rename_input = attempted_name.to_string_lossy().into_owned();
         self.rename_input_history.reset();
@@ -562,7 +505,7 @@ impl FileBrowser {
         }
     }
 
-    /// Esc 放弃改名：名字不改、不入队。点别处才是提交（`dismiss_overlay_layer` 收尾时）。
+    /// Esc 放弃改名：名字不改、不入队。点别处才是提交（`dismiss_floating` 收尾时）。
     pub(super) fn cancel_rename(&mut self) -> Task<Message> {
         self.renaming = None;
         self.rename_rejection = None;
@@ -574,7 +517,6 @@ impl FileBrowser {
             return Task::none();
         }
 
-        self.context_menu = None;
         self.select_path(path.clone());
         self.rename_input_history.reset();
         self.rename_rejection = None;
@@ -583,16 +525,18 @@ impl FileBrowser {
             .map_or(EntryNameKind::File, EntryNameKind::from);
         let stem = rename_stem_graphemes(&self.rename_input, kind);
         self.renaming = Some(path);
-        let input_id = rename_input_id();
-        Task::batch([
-            iced::widget::operation::focus(input_id.clone()),
-            iced::widget::operation::select_range(input_id, 0, stem),
-        ])
+        Task::ui(UiRequest::FocusRename(TextSelection::Range {
+            start: 0,
+            end: stem,
+        }))
     }
 
     pub(super) fn begin_rename_selected(&mut self) -> Task<Message> {
         if !self.file_browser_content_shortcuts_enabled() {
             return Task::none();
+        }
+        if self.batch_rename_available_for_selection() {
+            return self.handle_batch_rename_message(BatchRenameMessage::OpenSelected);
         }
         let Some(path) = self.tab().selected.clone() else {
             return Task::none();
@@ -615,18 +559,6 @@ impl FileBrowser {
     pub(super) fn apply_rename_input_change(&mut self, value: String) -> Task<Message> {
         self.rename_input_history
             .apply_input_change(&mut self.rename_input, value);
-        self.rename_rejection = None;
-        Task::none()
-    }
-
-    pub(super) fn undo_rename_input_change(&mut self) -> Task<Message> {
-        self.rename_input_history.undo(&mut self.rename_input);
-        self.rename_rejection = None;
-        Task::none()
-    }
-
-    pub(super) fn redo_rename_input_change(&mut self) -> Task<Message> {
-        self.rename_input_history.redo(&mut self.rename_input);
         self.rename_rejection = None;
         Task::none()
     }
@@ -671,11 +603,7 @@ fn rename_stem_graphemes(name: &str, kind: EntryNameKind) -> usize {
 }
 
 fn focus_rename_input_command() -> Task<Message> {
-    let input_id = rename_input_id();
-    Task::batch([
-        iced::widget::operation::focus(input_id.clone()),
-        iced::widget::operation::select_all(input_id),
-    ])
+    Task::ui(UiRequest::FocusRename(TextSelection::All))
 }
 
 #[cfg(test)]

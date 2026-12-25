@@ -13,7 +13,8 @@ use self::seven_zip::{extract_archive_with_seven_zip, inspect_archive_with_seven
 use self::tar::extract_tar_archive;
 use crate::{ArchivePassword, ArchiveProgress, FileError, FileOperationControls};
 
-mod seven_zip;
+pub(crate) mod display_names;
+pub(crate) mod seven_zip;
 pub(crate) mod tar;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,10 +297,13 @@ pub(crate) fn archive_suffix(file_name: &str) -> Option<(&str, ArchiveExtraction
 fn archive_suffix_entry(
     file_name: &str,
 ) -> Option<(&'static str, ArchiveExtractionFormat, ArchiveKind)> {
-    let lower = file_name.to_ascii_lowercase();
+    let name = file_name.as_bytes();
     ARCHIVE_SUFFIXES
         .iter()
-        .find(|(suffix, _, _)| lower.ends_with(suffix))
+        .find(|(suffix, _, _)| {
+            name.len() >= suffix.len()
+                && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        })
         .copied()
 }
 

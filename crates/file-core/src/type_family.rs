@@ -1,11 +1,11 @@
-//! 文件的类别（文档、代码、表格……），给图标用：只看名字查类型库，不读文件。规则和 GIO、Qt
-//! 给没有专门图标的类型找通用图标一样——类型库里声明的通用图标名，没声明的看大类（text/、
+//! 文件的类别（文档、代码、表格……），给图标用：只看名字查类型库，不读文件。先认类型库里声明的通用图标名，没声明的看大类（text/、
 //! image/……）；类型库没写的源代码、磁盘映像、数据库由下面三张表补上。
 
 use std::path::Path;
 
+use crate::archive_extraction::{archive_kind_for_path, ArchiveKind};
 use crate::media::{media_of_name, MediaByName};
-use crate::mime::{MimeDatabase, NameType};
+use crate::mime::{MimeDatabase, NameType, TypeName};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeFamily {
@@ -93,26 +93,57 @@ const DATABASE_TYPES: [&str; 4] = [
     "application/vnd.dbf",
 ];
 
-/// 同一次查表得出的两种结论；列表里的条目把它记在共享记录里，每个条目只查一次。
+/// 只看名字得出的结论；列表里的条目把它记在共享记录里，每个条目只查一次。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NameTypes {
+    pub(crate) name: TypeName,
     pub(crate) media: MediaByName,
     pub(crate) family: TypeFamily,
+    pub(crate) archive: Option<ArchiveKind>,
+}
+
+/// 由类型定的那几样结论：一个文件夹里几万个名字也就几种类型，库里按类型记着（[`MimeDatabase::verdict`]）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TypeVerdict {
+    name: TypeName,
+    media: MediaByName,
+    family: TypeFamily,
+}
+
+impl TypeVerdict {
+    pub(crate) fn of(types: &MimeDatabase, name: &NameType) -> Self {
+        let media = media_of_name(types, name);
+        let mime = name.clone().without_content();
+        Self {
+            name: mime.map_or(TypeName::UNKNOWN, |mime| {
+                TypeName::of(&types.canonical(&mime))
+            }),
+            media,
+            family: family_of_name(types, name, media),
+        }
+    }
 }
 
 pub(crate) fn name_types(path: &Path) -> NameTypes {
     let Some(file_name) = path.file_name() else {
         return NameTypes {
+            name: TypeName::UNKNOWN,
             media: MediaByName::Other,
             family: TypeFamily::Other,
+            archive: None,
         };
     };
     let types = MimeDatabase::system();
-    let name = types.type_from_name(file_name);
-    let media = media_of_name(&types, &name);
-    NameTypes {
+    let TypeVerdict {
+        name,
         media,
-        family: family_of_name(&types, &name, media),
+        family,
+    } = types.verdict(types.type_from_name(file_name));
+    NameTypes {
+        name,
+        media,
+        family,
+        archive: archive_kind_for_path(path),
     }
 }
 
@@ -156,7 +187,7 @@ fn family_of_type(types: &MimeDatabase, mime: &str) -> TypeFamily {
     if DATABASE_TYPES.contains(&mime) {
         return TypeFamily::Database;
     }
-    // 和 GIO 一样先试类型自己的图标名（text/html → text-html，它本身就是一个通用图标名），
+    // 先试类型自己的图标名（text/html → text-html，它本身就是一个通用图标名），
     // 再试声明的通用图标名。
     family_of_generic_icon(&mime.replace('/', "-"))
         .or_else(|| types.generic_icon(mime).and_then(family_of_generic_icon))

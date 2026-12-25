@@ -2,25 +2,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use bennu_state::{BrowserSessionStore, StateDatabase, UserSettingsStore};
-use desktop_linux::{
-    installed_terminals, open_terminal_at_directory, open_url, read_desktop_clipboard,
-    FileClipboardError, TerminalChoice, WaylandDataDevice,
+use bennu_state::{
+    BrowserSessionStore, FolderSortChange, FolderSortStore, StateDatabase, StoredFolderSort,
+    StoredWindowSize, UserSettingsStore, WindowSizeStore,
 };
+use desktop_linux::{installed_terminals, open_terminal_at_directory, open_url, TerminalChoice};
 use file_core::{
     check_transfer_conflicts as check_core_transfer_conflicts,
     create_file_with_contents_at_available_name, scan_trash_with_cancellation, ScanOptions,
     TransferConflictCheck, TransferConflictItem, TransferConflictStrategy, TrashScan,
 };
-use iced::Task;
+use crate::task::Task;
 
 use tokio_util::sync::CancellationToken;
 
 use crate::app::archive_member_password::ArchiveMemberPasswordAction;
 use crate::config;
 use crate::model::{
-    AddressSuggestionRequest, LandingFolder, LoadedStateDatabase, Message, PendingOperation,
-    SidebarLocation, StartupEnvironment, StartupSessionPlanRequest, TransferConflictMode,
+    AddressSuggestionRequest, LoadedStateDatabase, Message, SidebarLocation, StartupEnvironment,
+    StartupSessionPlanRequest, TransferConflictMode,
 };
 use crate::startup_rendering::{StartupRenderingEnvironment, StartupRenderingEnvironmentStatus};
 use crate::startup_trace;
@@ -44,8 +44,9 @@ mod browser_session;
 mod config_persistence;
 pub(crate) use config_persistence::{save_app_config_command, save_user_preferences_command};
 mod file_chooser;
-use file_chooser::choose_file;
-pub(crate) use file_chooser::{choose_directory, choose_picture};
+pub(crate) use file_chooser::{choose_directory, choose_file, choose_picture};
+mod launcher;
+pub(crate) use launcher::{launcher_icon_command, read_launcher, save_launcher};
 mod open_with;
 pub(crate) use open_with::{
     application_icons_command, choose_program_command, open_with_default_program,
@@ -112,10 +113,6 @@ pub(crate) use startup_paths::classify_startup_session;
 pub(crate) use startup_paths::{
     startup_directory_validation_command, startup_session_plan_command,
 };
-mod wayland_dnd;
-pub(crate) use wayland_dnd::wayland_dnd_window_handle_command;
-mod x11_dnd;
-pub(crate) use x11_dnd::x11_dnd_window_handle_command;
 
 pub(crate) fn startup_environment_command(
     startup_rendering_environment: StartupRenderingEnvironment,
@@ -158,6 +155,72 @@ pub(crate) fn save_column_width_overrides_command(
             reference_content_width,
         ),
         Message::ColumnWidthOverrideSaved,
+    )
+}
+
+/// 窗口 `window_key` 记住的大小，在后台读库。读不了（没有库、库坏了）当没记过：开窗口照默认大小，不报错。
+pub(crate) async fn read_window_sizes(
+    store: Option<WindowSizeStore>,
+    window_key: &'static str,
+) -> Vec<StoredWindowSize> {
+    let Some(store) = store else {
+        return Vec::new();
+    };
+    let read = tokio::task::spawn_blocking(move || store.read(window_key)).await;
+    match read {
+        Ok(Ok(remembered)) => remembered,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, window_key, "could not read remembered window sizes");
+            Vec::new()
+        }
+        Err(error) => {
+            tracing::warn!(%error, window_key, "could not read remembered window sizes");
+            Vec::new()
+        }
+    }
+}
+
+/// 记下窗口 `window_key` 在一块屏幕上的大小（后台写库）。
+pub(crate) fn save_window_size_command(
+    store: WindowSizeStore,
+    window_key: &'static str,
+    remembered: StoredWindowSize,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || store.write(window_key, remembered))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+        },
+        Message::SettingsWindowSizeSaved,
+    )
+}
+
+pub(crate) fn save_folder_sorts_command(
+    store: FolderSortStore,
+    changes: Vec<FolderSortChange>,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || store.apply(&changes))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+        },
+        Message::FolderSortsSaved,
+    )
+}
+
+pub(crate) fn read_folder_sorts_command(store: FolderSortStore) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || store.read())
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| error.to_string())
+        },
+        Message::StoredFolderSortsRead,
     )
 }
 
@@ -343,27 +406,6 @@ pub(crate) fn open_new_window_command(directory: PathBuf) -> Task<Message> {
     )
 }
 
-/// `clipboard` 是 `None` 时（X11、主窗口还没挂上数据设备）读不了，粘贴退回本程序记着的那一批。
-pub(crate) fn read_desktop_clipboard_command(
-    clipboard: Option<WaylandDataDevice>,
-    paste_target: LandingFolder,
-    fallback_operation: Option<PendingOperation>,
-) -> Task<Message> {
-    let issued_target = paste_target;
-    let issued_fallback = fallback_operation.clone();
-    Task::perform(
-        async move {
-            let clipboard = clipboard.ok_or(FileClipboardError::Unavailable)?;
-            read_desktop_clipboard(&clipboard).await
-        },
-        move |content| Message::DesktopClipboardReadFinished {
-            paste_target: issued_target.clone(),
-            fallback_operation: issued_fallback.clone(),
-            content: content.map_err(|error| error.to_string()),
-        },
-    )
-}
-
 /// `path` 是首选路径；被占用时 file-core 原子创建并续编号。
 pub(crate) fn create_clipboard_file_command(path: PathBuf, contents: Vec<u8>) -> Task<Message> {
     Task::perform(
@@ -382,19 +424,19 @@ pub(crate) fn check_transfer_conflicts_command(
     access: file_operations::TransferAccess,
     transfers: Vec<QueuedTransfer>,
 ) -> Task<Message> {
-    let issued_transfers = transfers.clone();
     Task::perform(
         async move {
-            if access.is_own() {
+            let conflicts = if access.is_own() {
                 check_transfer_conflicts(&transfers).await
             } else {
                 file_operations::check_administrator_transfer_conflicts(&transfers, access).await
-            }
+            };
+            (transfers, conflicts)
         },
-        move |conflicts| Message::TransferConflictsChecked {
+        move |(transfers, conflicts)| Message::TransferConflictsChecked {
             mode,
             access,
-            transfers: issued_transfers.clone(),
+            transfers,
             conflicts,
         },
     )
@@ -496,6 +538,7 @@ async fn load_startup_environment(
 /// 启动时只有这一步依赖读设置；它出问题不牵连主目录、数据库位置等真值。
 struct LoadedStartupSettings {
     user_config: config::UserConfig,
+    folder_sorts: Result<Vec<StoredFolderSort>, String>,
     settings_recoveries: Vec<config::SettingsRecovery>,
 }
 
@@ -506,12 +549,19 @@ fn load_startup_settings() -> LoadedStartupSettings {
     startup_trace::mark_once("startup_user_config_loaded");
     LoadedStartupSettings {
         user_config: loaded_user_config.config,
+        folder_sorts: read_startup_folder_sorts(),
         settings_recoveries: loaded_app_config
             .recovery
             .into_iter()
             .chain(loaded_user_config.recovery)
             .collect(),
     }
+}
+
+fn read_startup_folder_sorts() -> Result<Vec<StoredFolderSort>, String> {
+    StateDatabase::open(config::default_state_database_path())
+        .and_then(|database| FolderSortStore::from(database).read())
+        .map_err(|error| error.to_string())
 }
 
 async fn startup_environment_with(
@@ -531,6 +581,7 @@ async fn startup_environment_with(
         home: file_core::app_dirs::home_dir(),
         system_language: bennu_localization::detect_system_language(),
         user_config: settings.user_config,
+        folder_sorts: settings.folder_sorts,
         settings_recoveries: settings.settings_recoveries,
         state_database_path: config::default_state_database_path(),
         rendering_environment_status,
@@ -549,6 +600,7 @@ fn settings_after_load_crash(error: &str) -> LoadedStartupSettings {
     );
     LoadedStartupSettings {
         user_config: config::default_user_config(),
+        folder_sorts: Ok(Vec::new()),
         settings_recoveries: [
             config::SettingsSource::Preferences,
             config::SettingsSource::AppConfig,

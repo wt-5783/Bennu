@@ -1,12 +1,15 @@
 //! 文本预览：把文档要的后台读取变成任务，把读回来的结果交回文档；查看器事件、文件
 //! 变化、改编码重新打开也在这里。
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::task::Task;
 use encoding_rs::Encoding;
-use iced::futures::{future, stream, StreamExt};
-use iced::{Subscription, Task};
+use futures::{future, stream, StreamExt};
+use tondo_ui::markdown::ReadingPlace;
+use tondo_ui::Subscription;
 
 use crate::preview::{PreviewContent, PreviewState};
 use crate::preview_message::PreviewMessage;
@@ -16,6 +19,7 @@ use crate::text_document::{
     FileChange, MatchScanner, RowReader, TextJump, TextOpened, TextPreviewDocument, TextRead,
     TextReadReply, TextReadReplyKind, TextViewerEvent,
 };
+use crate::text_editing::{read_editable, EditableText};
 use crate::text_preview_loading::{reopen_text_preview, TextEncodingChoice};
 
 impl super::PreviewEngine {
@@ -33,7 +37,10 @@ impl super::PreviewEngine {
         task
     }
 
-    pub fn handle_text_viewer_event(&mut self, event: TextViewerEvent) -> Task<PreviewMessage> {
+    pub(crate) fn handle_text_viewer_event(
+        &mut self,
+        event: TextViewerEvent,
+    ) -> Task<PreviewMessage> {
         let Some(document) = self.active_text_preview_document_mut() else {
             return Task::none();
         };
@@ -49,11 +56,15 @@ impl super::PreviewEngine {
             // 视图设置归宿主，引擎的 handle 已经把它还给宿主。
             TextViewerEvent::ChangeView(_) => Task::none(),
             TextViewerEvent::Find(event) => self.handle_find_event(event),
+            TextViewerEvent::CopyRefused => {
+                document.refuse_copy();
+                Task::none()
+            }
+            TextViewerEvent::CopyRefusalSeen => {
+                document.hide_copy_refusal();
+                Task::none()
+            }
             TextViewerEvent::CopyRequested { from, to, target } => {
-                // 超过 15 MB 不复制（子任务 4 补提示）。
-                if !TextPreviewDocument::copy_fits(from, to) {
-                    return Task::none();
-                }
                 let source = document.source();
                 let decoding = document.decoding();
                 let len = document.len();
@@ -74,7 +85,7 @@ impl super::PreviewEngine {
         }
     }
 
-    pub fn accept_text_read(
+    pub(crate) fn accept_text_read(
         &mut self,
         document_id: u64,
         reply: TextReadReply,
@@ -141,17 +152,14 @@ impl super::PreviewEngine {
             TextReadReplyKind::Selection {
                 target,
                 outcome: Ok(text),
-            } if !text.is_empty() => match target {
-                ClipboardTarget::Standard => iced::clipboard::write(text),
-                ClipboardTarget::Primary => iced::clipboard::write_primary(text),
-            },
+            } if !text.is_empty() => crate::task::write_clipboard(target, text),
             TextReadReplyKind::Selection { .. } => Task::none(),
             TextReadReplyKind::Reopened(outcome) => self.accept_reopened_text(outcome),
         }
     }
 
     /// 文件监视说可能变了：后台比对文件戳。
-    pub fn handle_text_file_changed(&mut self, document_id: u64) -> Task<PreviewMessage> {
+    pub(crate) fn handle_text_file_changed(&mut self, document_id: u64) -> Task<PreviewMessage> {
         let Some(document) = self
             .active_text_preview_document_mut()
             .filter(|document| document.id() == document_id)
@@ -168,7 +176,7 @@ impl super::PreviewEngine {
     }
 
     /// 用户指定编码：按新编码重新打开，停在原来的位置。
-    pub fn select_text_preview_encoding(
+    pub(crate) fn select_text_preview_encoding(
         &mut self,
         encoding: &'static Encoding,
     ) -> Task<PreviewMessage> {
@@ -243,10 +251,12 @@ impl super::PreviewEngine {
         let path = previous.path().to_path_buf();
         let mode = previous.rendered_preview_mode();
         let find = previous.carried_find();
+        let places = previous.reading_places().clone();
         match outcome {
             Ok(opened) => {
                 let mut task = self.open_text_document(path.clone(), &opened);
                 if let Some(document) = self.text_preview_document.as_mut() {
+                    document.keep_reading_at(places);
                     let mut reads = document.select_rendered_preview_mode(mode);
                     reads.extend(document.restore_find(find));
                     task = Task::batch([task, text_read_tasks(document, reads)]);
@@ -262,18 +272,49 @@ impl super::PreviewEngine {
         }
     }
 
-    pub fn active_text_preview_document_mut(&mut self) -> Option<&mut TextPreviewDocument> {
+    pub(crate) fn active_text_preview_document_mut(&mut self) -> Option<&mut TextPreviewDocument> {
         let path = active_text_preview_path(self.preview.as_ref())?.to_path_buf();
         self.text_preview_document
             .as_mut()
             .filter(|document| document.path() == path)
     }
 
-    pub fn active_text_preview_document(&self) -> Option<&TextPreviewDocument> {
+    pub(crate) fn active_text_preview_document(&self) -> Option<&TextPreviewDocument> {
         let path = active_text_preview_path(self.preview.as_ref())?;
         self.text_preview_document
             .as_ref()
             .filter(|document| document.path() == path)
+    }
+
+    /// 正在看的是能就地改的 Markdown。先拷到本机再看的（网盘上的、以管理员身份看的、压缩包里的）不能：改的是那份拷贝。
+    pub fn markdown_to_edit(&self) -> Option<MarkdownToEdit<'_>> {
+        let document = self.active_text_preview_document()?;
+        let is_the_file_itself = self.preview_shown_path.as_deref() == Some(document.path());
+        (document.has_rendered_markdown() && is_the_file_itself)
+            .then_some(MarkdownToEdit { document })
+    }
+}
+
+/// 见 [`super::PreviewEngine::markdown_to_edit`]。
+pub struct MarkdownToEdit<'a> {
+    document: &'a TextPreviewDocument,
+}
+
+impl MarkdownToEdit<'_> {
+    pub fn path(&self) -> &Path {
+        self.document.path()
+    }
+
+    /// 预览窗口里看到了哪：编辑器从这里接着。
+    pub fn place(&self) -> &ReadingPlace {
+        self.document
+            .reading_places()
+            .on(super::PreviewLoadSurface::StandaloneWindow)
+    }
+
+    /// 整篇读出来，按现在显示用的编码解。
+    pub fn read(&self) -> impl Future<Output = Result<EditableText, String>> + Send + 'static {
+        read_editable(self.document.path().to_path_buf(), self.document.decoding())
     }
 }
 

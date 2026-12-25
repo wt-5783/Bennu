@@ -2,6 +2,7 @@
 //! 再按目标盘的并行度同时做顶层各项。
 //! 不写状态库；中途崩溃就停在那，已经放好的留着，没写完的文件是它的 `.part`。
 //! 一项出错不拦其它项：能做的都做完，最后按第一个错误收尾，已完成的照常进入部分结果。
+//! 跨盘移动的源最后一起删：全部放好、目标盘真写完之后（见 [`UnfinishedMoves`]）。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -11,13 +12,15 @@ use std::time::Instant;
 
 use file_core::{
     claim_keep_both_targets, copy_path_with_options, move_path_with_options, CopiedTarget,
-    FileError, FileOperationControls, FileTransferOptions, TransferConflictStrategy,
-    TransferOperation, TransferRequest, TransferStrategyEngine, TransferSurvey,
+    FileError, FileOperationControls, FileTransferOptions, MovedSources, SpaceShortage,
+    TransferConflictStrategy, TransferOperation, TransferRequest, TransferStrategyEngine,
+    TransferSurvey, WrittenFilesystems,
 };
 
+use crate::events::space_shortage_reason;
 use crate::{
     CompletedTransfer, FileOperationCompletion, FileOperationEvent, FileOperationEventSender,
-    FileOperationHistoryEligibility, FileOperationOutcome, QueuedTransfer, TransferEntryChange,
+    FileOperationHistoryEligibility, FileOperationOutcome, QueuedTransfer, TransferEntrySnapshot,
 };
 
 use super::{progress_due, QueuedTransferMode, BYTE_PROGRESS_UI_INTERVAL};
@@ -67,7 +70,13 @@ pub(super) async fn run_queued_transfers(
         Err(error) => return settled.stopped(error),
     };
     if let Err(error) = wait_until_space_fits(&survey, &controls, task_id, output).await {
-        return settled.stopped(error);
+        return match error {
+            NoSpace::Interrupted(error) => settled.stopped(error),
+            NoSpace::Unanswered(shortage) => FileOperationCompletion::Failed {
+                error: space_shortage_reason(&shortage),
+                partial_outcome: settled.outcome(),
+            },
+        };
     }
     progress.count(&survey);
 
@@ -89,6 +98,7 @@ pub(super) async fn run_queued_transfers(
     let mut pending = transfers.iter().cloned().enumerate();
     let mut first_error: Option<FileError> = None;
     let mut stopped: Option<FileError> = None;
+    let mut unfinished = UnfinishedMoves::default();
     loop {
         while stopped.is_none() && running.len() < parallelism {
             let Some((index, transfer)) = pending.next() else {
@@ -102,16 +112,18 @@ pub(super) async fn run_queued_transfers(
                 Some(engine) => options.with_strategy_engine(engine.clone()),
                 None => options,
             };
+            let moved = MovedSources::new(unfinished.written.clone());
             running.spawn(async move {
                 let placed = match mode {
                     QueuedTransferMode::Copy => {
                         copy_path_with_options(&transfer.source, &transfer.target, options).await
                     }
                     QueuedTransferMode::Move => {
-                        move_path_with_options(&transfer.source, &transfer.target, options).await
+                        move_path_with_options(&transfer.source, &transfer.target, options, &moved)
+                            .await
                     }
                 };
-                (index, transfer.source, placed)
+                (index, transfer.source, placed, moved)
             });
         }
         tokio::select! {
@@ -121,37 +133,105 @@ pub(super) async fn run_queued_transfers(
             }
             finished = running.join_next() => {
                 let Some(finished) = finished else { break };
-                let Ok((index, source, placed)) = finished else { continue };
+                let Ok((index, source, placed, moved)) = finished else { continue };
                 // 这一项的进度事件都先算进去，再结算它。
                 while let Ok(event) = progress_events.try_recv() {
                     runner.progress.observe(&event);
                 }
                 runner.progress.settle(index);
-                match placed {
-                    Ok(CopiedTarget { target: Some(target), metadata_loss }) => {
-                        let transfer = CompletedTransfer { source, target };
-                        if mode == QueuedTransferMode::Move {
-                            runner.renamed.push(transfer.clone());
-                        }
-                        settled.transfers.push(transfer);
+                let placed = match placed {
+                    Ok(CopiedTarget { target, metadata_loss, leftover_backup }) => {
                         settled.metadata_loss.absorb(metadata_loss);
+                        first_error = first_error.or(leftover_backup);
+                        target.map(|target| CompletedTransfer { source, target })
                     }
-                    Ok(CopiedTarget { target: None, .. }) => {}
                     Err(error @ (FileError::Cancelled | FileError::ApplicationStopping)) => {
                         stopped.get_or_insert(error);
+                        None
                     }
                     Err(error) => {
                         first_error.get_or_insert(error);
+                        None
                     }
+                };
+                if !moved.is_empty() {
+                    unfinished.moves.push(UnfinishedMove { placed, moved });
+                } else if let Some(transfer) = placed {
+                    if mode == QueuedTransferMode::Move {
+                        runner.renamed.push(transfer.clone());
+                    }
+                    settled.transfers.push(transfer);
                 }
                 runner.send_progress_if_due().await;
             }
         }
     }
     runner.send_progress().await;
+    if stopped.is_none() && !unfinished.moves.is_empty() {
+        let renamed_already = settled.transfers.len();
+        let _ = output.send(FileOperationEvent::Flushing { task_id }).await;
+        match unfinished.finish(controls, &mut settled).await {
+            Ok(()) => {}
+            Err(error @ (FileError::Cancelled | FileError::ApplicationStopping)) => {
+                stopped = Some(error);
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+        runner
+            .renamed
+            .extend_from_slice(&settled.transfers[renamed_already..]);
+        runner.send_progress().await;
+    }
     match stopped.or(first_error) {
         Some(error) => settled.stopped(error),
         None => FileOperationCompletion::Succeeded(settled.outcome()),
+    }
+}
+
+/// 跨盘移动放好了、源还没删的项。取消、退出时源一个不删，它们就不算移动过：两边都有，不会丢。
+#[derive(Default)]
+struct UnfinishedMoves {
+    written: Arc<WrittenFilesystems>,
+    moves: Vec<UnfinishedMove>,
+}
+
+struct UnfinishedMove {
+    /// 放了一半就出错的那一项没有：里面放好的那些照样要删源，重试时才只剩没放的。
+    placed: Option<CompletedTransfer>,
+    moved: MovedSources,
+}
+
+impl UnfinishedMoves {
+    /// 等目标盘写完，再删源。源删不掉的那一项也算做成了：东西已经在新地方，重做只会拿剩下的去换它。
+    async fn finish(
+        self,
+        mut controls: FileOperationControls,
+        settled: &mut SettledTransfers,
+    ) -> Result<(), FileError> {
+        self.written.flush(&mut controls).await?;
+        controls.wait_until_running().await?;
+        let (placed, moved): (Vec<_>, Vec<_>) = self
+            .moves
+            .into_iter()
+            .map(|UnfinishedMove { placed, moved }| (placed, moved))
+            .unzip();
+        let removed = MovedSources::remove_all(moved, &controls).await?;
+        let (mut interrupted, mut first_error) = (None, None);
+        for (placed, removed) in placed.into_iter().zip(removed) {
+            match removed {
+                // 还没开始删就停了，源还在：不算移动过。
+                Err(error @ (FileError::Cancelled | FileError::ApplicationStopping)) => {
+                    interrupted.get_or_insert(error);
+                }
+                removed => {
+                    settled.transfers.extend(placed);
+                    first_error = first_error.or(removed.err());
+                }
+            }
+        }
+        interrupted.or(first_error).map_or(Ok(()), Err)
     }
 }
 
@@ -196,7 +276,7 @@ impl TransferRunner<'_> {
 async fn send_incoming(
     output: &FileOperationEventSender,
     task_id: u64,
-    changes: Vec<TransferEntryChange>,
+    changes: Vec<TransferEntrySnapshot>,
 ) {
     if changes.is_empty() {
         return;
@@ -278,23 +358,36 @@ async fn survey_transfers(
 }
 
 /// 动手前看目标盘放不放得下。放不下就停住问用户，一个字节都不写：界面把任务暂停、弹框；
-/// 恢复运行（重试）就重新算，取消就按取消收尾。
+/// 恢复运行（重试）就重新算，取消就按取消收尾，没人能答就是放不下、做不成。
 async fn wait_until_space_fits(
     survey: &TransferSurvey,
     controls: &FileOperationControls,
     task_id: u64,
     output: &FileOperationEventSender,
-) -> Result<(), FileError> {
+) -> Result<(), NoSpace> {
     let mut controls = controls.clone();
     while let Some(shortage) = survey.space_shortage().await {
         let ask = async {
             let _ = output
-                .send(FileOperationEvent::SpaceShortage { task_id, shortage })
+                .send(FileOperationEvent::SpaceShortage {
+                    task_id,
+                    shortage: shortage.clone(),
+                })
                 .await;
         };
-        controls.ask_and_wait_for_resume(ask).await?;
+        match controls.ask_and_wait_for_resume(ask).await {
+            Ok(()) => {}
+            Err(FileError::ApplicationStopping) => return Err(NoSpace::Unanswered(shortage)),
+            Err(error) => return Err(NoSpace::Interrupted(error)),
+        }
     }
     Ok(())
+}
+
+/// 等地方时停下的原因。
+enum NoSpace {
+    Interrupted(FileError),
+    Unanswered(SpaceShortage),
 }
 
 /// 搬运策略（克隆 / 内核快拷 / 用户态）和并行度取决于目标盘：同一个目标目录只探测一次，

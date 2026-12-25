@@ -10,9 +10,11 @@ use crate::app::FileBrowser;
 use crate::config;
 use crate::model::BrowserLocation;
 use crate::model::{
-    BrowserViewMode, ClipboardBatch, DestructiveActionConfirmation, FileDragStationaryAction,
-    FileDropTarget, FileEntryContentModifier, LandingFolder, PendingOperation,
+    BrowserViewMode, DestructiveActionConfirmation, FileEntryContentModifier, LandingFolder,
+    PendingOperation,
 };
+use crate::task::Action;
+use crate::ui_request::UiRequest;
 use desktop_linux::{NetworkConnection, NetworkConnectionId, NetworkMountState, NetworkProtocol};
 use file_core::{DirectoryEntry, EntryMetadata, FileKind};
 use file_operations::{
@@ -70,82 +72,70 @@ fn mount_network_connection(browser: &mut FileBrowser, mount_path: PathBuf) {
         .accept_loaded(vec![(id, NetworkMountState::Mounted(mount_path))]);
 }
 
-#[test]
-fn entry_hover_uses_current_level_for_paste_and_directory_for_drop() {
-    let current_dir = PathBuf::from("/workspace");
-    let source = current_dir.join("report.txt");
-    let directory = current_dir.join("project");
-    let mut browser = browser_with_entries(std::slice::from_ref(&source));
-    browser.tab_mut().choose_view_mode(BrowserViewMode::List);
-    browser.tab_mut().entries = vec![
-        test_entry(&source),
-        test_entry_with_kind(&directory, FileKind::Directory),
-    ]
-    .into();
-
-    drop(browser.handle_entry_hovered(directory.clone()));
-    assert_eq!(
-        browser.paste_target().map(|target| target.directory),
-        Some(current_dir.clone())
-    );
-    drop(browser.handle_entry_hovered(source.clone()));
-    assert_eq!(
-        browser.paste_target().map(|target| target.directory),
-        Some(current_dir.clone())
-    );
-
+/// 放进剪贴板，后台那一步当场做完。
+fn on_clipboard(
+    browser: &mut FileBrowser,
+    put: impl FnOnce(&mut FileBrowser) -> crate::task::Task<crate::model::Message>,
+) {
+    drop(put(browser));
     browser
-        .cursor_position
-        .set(Some(iced::Point::new(0.0, 0.0)));
-    drop(browser.start_file_drag(source, FileDragStationaryAction::SelectionOnly, Vec::new()));
-    drop(browser.update_file_drag(iced::Point::new(10.0, 0.0)));
-    drop(browser.handle_entry_hovered(directory.clone()));
-
-    assert_eq!(
-        browser.paste_target().map(|target| target.directory),
-        Some(current_dir.clone())
-    );
-    drop(browser.handle_drop_target_hovered(directory.clone()));
-    assert_eq!(
-        browser.paste_target().map(|target| target.directory),
-        Some(current_dir.clone())
-    );
-    assert!(matches!(
-        browser
-            .file_drop_session
-            .as_ref()
-            .and_then(|session| session.hovered_target.as_ref()),
-        Some(FileDropTarget::Directory(target)) if target == &directory
-    ));
+        .clipboard_batch
+        .as_ref()
+        .expect("放了一批")
+        .prepare();
 }
 
+/// 复制出去的和粘贴读回来的都走窗口：放进剪贴板的几种格式，读回来还是同一批文件。
 #[test]
-fn cut_visual_modifier_requires_exact_move_source_membership() {
-    let source = PathBuf::from("/workspace/report.txt");
-    let move_operation =
-        ClipboardBatch::new(PendingOperation::Move(own_sources(vec![source.clone()])));
+fn copied_files_go_to_the_window_clipboard_and_paste_reads_them_back() {
+    use futures::StreamExt;
+
+    let file = PathBuf::from("/workspace/first.txt");
+    let mut browser = browser_with_entries(std::slice::from_ref(&file));
+    browser
+        .tab_mut()
+        .selected_paths
+        .replace(HashSet::from([file.clone()]));
+
+    let copied = browser.move_selected().into_stream().expect("要放进剪贴板");
+    let copied = futures::executor::block_on(copied.collect::<Vec<_>>());
+    let batch = copied
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Request(UiRequest::CopyFiles(batch)) => Some(batch),
+            _ => None,
+        })
+        .expect("没有交给窗口");
+
+    let mut pasting = browser.paste_pending().into_stream().expect("要读剪贴板");
+    let content = futures::executor::block_on(async {
+        let Some(Action::Request(UiRequest::ReadDesktopClipboard(reply))) = pasting.next().await
+        else {
+            panic!("没有向窗口读");
+        };
+        let mime = desktop_linux::DESKTOP_CLIPBOARD_MIMES[0];
+        let bytes = desktop_linux::file_clipboard_bytes(batch.selection(), mime);
+        reply
+            .send(Ok(Some((mime.to_owned(), bytes))))
+            .expect("还在等");
+        match pasting.next().await {
+            Some(Action::Output(crate::model::Message::DesktopClipboardReadFinished {
+                content,
+                ..
+            })) => content,
+            _ => panic!("读到了没有交回状态机"),
+        }
+    });
 
     assert_eq!(
-        move_operation.content_modifier_for_path(&source),
-        FileEntryContentModifier::Cut
-    );
-    assert_eq!(
-        move_operation.content_modifier_for_path(Path::new("/workspace/report.txt.bak")),
-        FileEntryContentModifier::None
-    );
-    assert_eq!(
-        move_operation.content_modifier_for_path(Path::new("/archive/report.txt")),
-        FileEntryContentModifier::None
-    );
-    let copy_operation =
-        ClipboardBatch::new(PendingOperation::Copy(own_sources(vec![source.clone()])));
-    assert_eq!(
-        copy_operation.content_modifier_for_path(&source),
-        FileEntryContentModifier::Copied
-    );
-    assert_eq!(
-        copy_operation.content_modifier_for_path(Path::new("/workspace/report.txt.bak")),
-        FileEntryContentModifier::None
+        content,
+        Ok(Some(desktop_linux::DesktopClipboardContent::Files(
+            desktop_linux::FileClipboardSelection::new(
+                desktop_linux::FileClipboardOperation::Move,
+                vec![file],
+                desktop_linux::FileAccess::Own,
+            )
+        )))
     );
 }
 
@@ -158,7 +148,7 @@ fn new_clipboard_operation_replaces_cut_visual_membership() {
         .tab_mut()
         .selected_paths
         .replace(HashSet::from([first.clone()]));
-    drop(browser.move_selected());
+    on_clipboard(&mut browser, FileBrowser::move_selected);
     assert_eq!(
         browser.file_entry_content_modifier(&first),
         FileEntryContentModifier::Cut
@@ -169,7 +159,7 @@ fn new_clipboard_operation_replaces_cut_visual_membership() {
         .tab_mut()
         .selected_paths
         .replace(HashSet::from([second.clone()]));
-    drop(browser.move_selected());
+    on_clipboard(&mut browser, FileBrowser::move_selected);
     assert_eq!(
         browser.file_entry_content_modifier(&first),
         FileEntryContentModifier::None
@@ -179,7 +169,7 @@ fn new_clipboard_operation_replaces_cut_visual_membership() {
         FileEntryContentModifier::Cut
     );
 
-    drop(browser.copy_selected());
+    on_clipboard(&mut browser, FileBrowser::copy_selected);
     assert_eq!(
         browser.file_entry_content_modifier(&second),
         FileEntryContentModifier::Copied
@@ -190,7 +180,7 @@ fn new_clipboard_operation_replaces_cut_visual_membership() {
 fn move_paste_consumes_cut_visual_membership() {
     let source = PathBuf::from("/workspace/report.txt");
     let mut browser = browser_with_entries(std::slice::from_ref(&source));
-    drop(browser.move_selected());
+    on_clipboard(&mut browser, FileBrowser::move_selected);
     assert_eq!(
         browser.file_entry_content_modifier(&source),
         FileEntryContentModifier::Cut
@@ -219,6 +209,30 @@ fn move_paste_into_own_subtree_enqueues_nothing() {
         PendingOperation::Move(own_sources(vec![project.clone()])),
     ));
     assert!(browser.operation_queue.tasks().is_empty());
+}
+
+/// 复制了再粘贴回原来的文件夹：多一份副本，不问「替换吗」（要替换的就是它自己）。
+#[tokio::test]
+async fn pasting_into_the_folder_it_was_copied_from_makes_a_copy_without_asking() {
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let report = folder.join("report.txt");
+    std::fs::write(&report, "report").unwrap();
+    let mut browser = browser_with_entries(std::slice::from_ref(&report));
+
+    for _ in 0..2 {
+        let pasted = browser.paste_operation(
+            LandingFolder::own(folder.clone()),
+            PendingOperation::Copy(own_sources(vec![report.clone()])),
+        );
+        crate::app::task_driving_tests::drive(&mut browser, pasted).await;
+        assert!(browser.transfer_conflict.is_none());
+    }
+
+    for name in ["report.txt", "report copy.txt", "report copy 2.txt"] {
+        let content = std::fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!(content, "report", "{name}");
+    }
 }
 
 #[test]
@@ -250,7 +264,7 @@ fn local_delete_still_uses_trash_operation() {
     assert!(browser.destructive_action_confirmation.is_none());
     assert_eq!(browser.operation_queue.tasks().len(), 1);
     assert!(matches!(
-        &browser.operation_queue.tasks()[0].operation,
+        &*browser.operation_queue.tasks()[0].operation,
         QueuedFileOperation::Trash { paths } if paths == &vec![local_path]
     ));
 }
@@ -347,7 +361,7 @@ fn duplicate_selected_enqueues_in_place_copies_for_whole_selection() {
     };
     assert_eq!(browser.operation_queue.tasks().len(), 1);
     assert!(matches!(
-        &browser.operation_queue.tasks()[0].operation,
+        &*browser.operation_queue.tasks()[0].operation,
         QueuedFileOperation::Duplicate { transfers, .. }
             if transfers == &vec![
                 keep_both(&report, "/workspace/report copy.pdf"),
@@ -421,7 +435,7 @@ fn new_folder_from_selection_enqueues_one_undoable_move_batch() {
 
     assert_eq!(browser.operation_queue.tasks().len(), 1);
     assert!(matches!(
-        &browser.operation_queue.tasks()[0].operation,
+        &*browser.operation_queue.tasks()[0].operation,
         QueuedFileOperation::GatherSelectionIntoNewFolder { directory, sources }
             if directory == &workspace.path().join("New Folder")
                 && sources == &vec![report.clone()]

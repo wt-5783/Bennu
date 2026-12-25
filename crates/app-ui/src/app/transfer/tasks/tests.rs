@@ -1,6 +1,6 @@
 //! 任务列表：面板里哪些行、未读、清除、进度环、接收任务的进度与取消。
 
-use local_send::ServiceEvent;
+use local_send::ReceiveEvent;
 
 use super::*;
 use crate::app::transfer::tests::{sample_device, start_sending};
@@ -11,8 +11,8 @@ fn browser() -> FileBrowser {
     FileBrowser::new(crate::config::default_user_config()).0
 }
 
-fn event(browser: &mut FileBrowser, event: ServiceEvent) {
-    drop(browser.handle_transfer_message(TransferMessage::ServiceEvent(event)));
+fn event(browser: &mut FileBrowser, event: ReceiveEvent) {
+    drop(browser.handle_transfer_message(TransferMessage::ReceiveEvent(event)));
 }
 
 fn file(id: &str, size: u64) -> FileMetadata {
@@ -47,7 +47,7 @@ fn received(second: local_send::ReceivedOutcome) -> local_send::ReceiveReport {
 fn start_receiving(browser: &mut FileBrowser, session: &str) {
     event(
         browser,
-        ServiceEvent::RequestAccepted {
+        ReceiveEvent::RequestAccepted {
             session_id: session.to_owned(),
             device: sample_device("phone"),
             files: vec![file("a", 100), file("b", 300)],
@@ -79,7 +79,7 @@ fn a_receive_shows_progress_per_file_and_its_result() {
     let mut browser = browser();
     start_receiving(&mut browser, "s");
 
-    let progress = |file_id: &str, received| ServiceEvent::ReceiveProgress {
+    let progress = |file_id: &str, received| ReceiveEvent::ReceiveProgress {
         session_id: "s".to_owned(),
         file_id: file_id.to_owned(),
         received,
@@ -93,7 +93,7 @@ fn a_receive_shows_progress_per_file_and_its_result() {
 
     event(
         &mut browser,
-        ServiceEvent::ReceiveFinished {
+        ReceiveEvent::ReceiveFinished {
             session_id: "s".to_owned(),
             report: received(local_send::ReceivedOutcome::Failed(
                 "write failed".to_owned(),
@@ -121,7 +121,7 @@ fn canceling_a_receive_shows_it_as_canceled_once_the_session_ends() {
 
     event(
         &mut browser,
-        ServiceEvent::ReceiveFinished {
+        ReceiveEvent::ReceiveFinished {
             session_id: "s".to_owned(),
             report: received(local_send::ReceivedOutcome::Canceled),
         },
@@ -190,7 +190,6 @@ fn unread_clear_and_the_indicator_cover_localsend_rows() {
     ));
     assert_eq!(browser.transfer_tasks.unread_count(), 2);
     assert_eq!(browser.transfer_tasks.active_fraction(), Some(0.25));
-    assert!(!browser.transfer_tasks.has_indeterminate());
 
     // 打开面板 = 都看过了。
     drop(browser.update(crate::model::Message::FileOperationIndicatorPressed));
@@ -204,39 +203,40 @@ fn unread_clear_and_the_indicator_cover_localsend_rows() {
 }
 
 #[test]
-fn waiting_for_acceptance_animates_the_indicator() {
+fn waiting_for_acceptance_reports_no_fraction() {
     let mut browser = browser();
     start_sending(&mut browser, "phone");
 
     assert!(browser.transfer_tasks.has_active());
     assert_eq!(browser.transfer_tasks.active_fraction(), None);
-    assert!(browser.transfer_tasks.has_indeterminate());
 }
 
 #[test]
 fn a_withdrawn_request_closes_its_confirmation() {
     let mut browser = browser();
-    browser.incoming_transfer = Some(IncomingTransferConfirmation {
-        device: sample_device("phone"),
-        session_id: "s".to_owned(),
-        files: Vec::new(),
-        add_to_favorites: false,
-    });
+    browser
+        .incoming_transfers
+        .push_back(IncomingTransferConfirmation::new(
+            sample_device("phone"),
+            "s".to_owned(),
+            Vec::new(),
+            None,
+        ));
 
     event(
         &mut browser,
-        ServiceEvent::RequestRejected {
+        ReceiveEvent::RequestRejected {
             session_id: "other".to_owned(),
         },
     );
-    assert!(browser.incoming_transfer.is_some());
+    assert_eq!(browser.incoming_transfers.len(), 1);
     event(
         &mut browser,
-        ServiceEvent::RequestRejected {
+        ReceiveEvent::RequestRejected {
             session_id: "s".to_owned(),
         },
     );
-    assert!(browser.incoming_transfer.is_none());
+    assert!(browser.incoming_transfers.is_empty());
 }
 
 #[test]

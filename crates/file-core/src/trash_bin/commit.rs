@@ -5,6 +5,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
+use futures_util::future::join_all;
 use tokio_util::sync::CancellationToken;
 
 use super::catalog::{
@@ -18,11 +19,12 @@ use super::model::{
 use super::mountinfo::{mounts_candidate_for_trash_probing, parse_mountinfo, MOUNTINFO_PATH};
 use super::operations::trash_info_name;
 use super::trash_info::{create_trash_info, remove_unused_trash_info};
+use crate::entry_naming::{entry_name_prefix, ENTRY_NAME_MAX_BYTES};
 use crate::mount_table::MountTableEntry;
 use crate::ops::{move_without_replacing, NoReplaceRenameError, SystemEntryFilesystem};
 use crate::{FileError, ScanWarning};
 
-/// 放入回收站并返回确切的条目，照 GLib `g_local_file_trash`：选好位置，先独占
+/// 放入回收站并返回确切的条目：选好位置，先独占
 /// `.trashinfo` 名字，再把文件移进 `files/`。位置用的是扫描同一套检查，所以放进去
 /// 的东西回收站页面一定看得到。
 pub async fn trash_path(
@@ -41,7 +43,21 @@ pub async fn trash_path(
     })?
 }
 
-/// 每次放入各读一次 mountinfo，同 GLib 每个文件各自查挂载点。
+/// 几个一起放，结果先后照 `paths`；一个放不进不拦别的。每个 `.trashinfo` 都要等它写到盘上才能动文件，一起等时
+/// 文件系统一次就全写下去了，不用一个个排着。
+pub async fn trash_paths(
+    paths: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> Vec<Result<TrashRestoreEntry, FileError>> {
+    join_all(
+        paths
+            .iter()
+            .map(|path| trash_path(path, cancellation.clone())),
+    )
+    .await
+}
+
+/// 每次放入各读一次 mountinfo。
 struct TrashCommitContext {
     data_home: PathBuf,
     uid: u32,
@@ -78,7 +94,7 @@ impl TrashCommitContext {
     }
 
     /// 与 Home Trash 同一挂载用 Home Trash；否则只用源挂载顶层的卷回收站，不退回
-    /// Home Trash 跨盘复制（同 GLib）。按挂载点而不是 `st_dev` 判断，同设备的 bind
+    /// Home Trash 跨盘复制。按挂载点而不是 `st_dev` 判断，同设备的 bind
     /// mount 之间 rename 也会失败。
     fn prepare_location(&self, path: &Path) -> Result<TrashLocationGuard, FileError> {
         let unavailable = |reason: String| FileError::TrashUnavailable {
@@ -246,8 +262,7 @@ fn move_into_location(
             }
         };
         let trash_path = location.files.path.join(&item_name);
-        // 名字已由 `.trashinfo` 独占（规范里名字归属以它为准），这里只防 `files/` 里的孤儿，
-        // 同 GLib/KDE。
+        // 名字已由 `.trashinfo` 独占（规范里名字归属以它为准），这里只防 `files/` 里的孤儿。
         if let Err(error) = move_without_replacing(&mut filesystem, path, &trash_path) {
             remove_unused_trash_info(&info_path);
             match error {
@@ -287,12 +302,15 @@ fn move_into_location(
     unreachable!("Trash item name candidates are unbounded")
 }
 
-/// 同名时照 GLib `get_unique_filename`：编号插在第一个点前（`a.2.tar.gz`、`.2.env`），
-/// 没有点就接在末尾。
+/// 同名时编号插在第一个点前（`a.2.tar.gz`、`.2.env`），没有点就接在末尾。太长的剪短，给 `.trashinfo` 留出
+/// 地方：原来叫什么写在 `.trashinfo` 里，恢复时不看这个名字。
 fn candidate_item_name(name: &OsStr, sequence: u64) -> OsString {
-    if sequence == 1 {
-        return name.to_os_string();
-    }
+    let number = match sequence {
+        1 => String::new(),
+        sequence => format!(".{sequence}"),
+    };
+    let info_extension = trash_info_name(OsStr::new("")).len();
+    let name = entry_name_prefix(name, ENTRY_NAME_MAX_BYTES - info_extension - number.len());
     let bytes = name.as_bytes();
     let (stem, extension) = bytes.split_at(
         bytes
@@ -300,10 +318,7 @@ fn candidate_item_name(name: &OsStr, sequence: u64) -> OsString {
             .position(|byte| *byte == b'.')
             .unwrap_or(bytes.len()),
     );
-    let mut candidate = stem.to_vec();
-    candidate.extend_from_slice(format!(".{sequence}").as_bytes());
-    candidate.extend_from_slice(extension);
-    OsString::from_vec(candidate)
+    OsString::from_vec([stem, number.as_bytes(), extension].concat())
 }
 
 /// 只 canonicalize 父目录，不跟随叶子：放入回收站的是链接本身。

@@ -5,7 +5,7 @@ use tempfile::{tempdir, TempDir};
 use super::super::catalog::discover_trash_locations_from_mountinfo;
 use super::super::scan::scan_trash_with_catalog;
 use super::*;
-use crate::{restore_trash_entry, ScanOptions, TransferConflictStrategy};
+use crate::{restore_trash_entry, ScanOptions};
 
 struct Fixture {
     _directory: TempDir,
@@ -118,15 +118,30 @@ async fn home_entry_matches_disk_and_scan_and_restores() {
     assert_eq!(mode(&trash_root), 0o700);
     assert_eq!(fixture.scanned_paths(), [paths(&entry)]);
 
-    let restored = restore_trash_entry(entry, TransferConflictStrategy::Fail)
-        .await
-        .unwrap();
+    let restored = restore_trash_entry(entry).await.unwrap();
     assert_eq!(restored, source);
     assert_eq!(fs::read(&source).unwrap(), b"payload");
 }
 
+/// 名字顶到文件系统上限的也放得进去、放得回来：回收站里的名字剪短了，原名记在 `.trashinfo` 里。
+#[tokio::test]
+async fn an_entry_with_the_longest_name_is_trashed_and_restored() {
+    let fixture = fixture("ext4", "/dev/test");
+    let source = fixture.root.join(format!("{}.txt", "字".repeat(83)));
+    let trashed = (0..2)
+        .map(|_| {
+            write_file(&source);
+            fixture.trash(&source).unwrap()
+        })
+        .collect::<Vec<_>>();
+    for entry in trashed {
+        assert_eq!(restore_trash_entry(entry).await.unwrap(), source);
+        fs::remove_file(&source).unwrap();
+    }
+}
+
 #[test]
-fn same_names_are_numbered_like_glib() {
+fn same_names_are_numbered_before_the_first_dot() {
     let fixture = fixture("ext4", "/dev/test");
     let trashed_names = |name: &str| {
         (0..3)
@@ -194,9 +209,7 @@ async fn volume_uses_the_sticky_shared_trash_with_a_relative_path() {
     let info = fs::read_to_string(&entry.info_path).unwrap();
     assert!(info.contains("\nPath=folder/item.txt\n"));
     assert_eq!(fixture.scanned_paths(), [paths(&entry)]);
-    let restored = restore_trash_entry(entry, TransferConflictStrategy::Fail)
-        .await
-        .unwrap();
+    let restored = restore_trash_entry(entry).await.unwrap();
     assert_eq!(restored, source);
 }
 

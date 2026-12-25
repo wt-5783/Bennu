@@ -43,7 +43,7 @@
 - **打开陌生文件也放心。** 图片等文件在一个锁死的独立进程里解码；ffmpeg、poppler、LibreOffice、7z、git 这些外部工具只能碰到要处理的文件，也不能联网。
 - **复制移动靠得住。** 多个任务同时跑，先写临时文件再改名，目标盘空间不够时开始前就停下。任务可以暂停、取消、失败后重试；关掉窗口也会在后台做完再通知你。
 - **标签和 Git 状态。** 给文件和文件夹打带颜色的标签，在侧栏按标签找；Git 仓库里文件名旁边直接显示状态。文件夹还能设颜色、标记和封面图。
-- **键盘就能做完。** 快捷键可改，支持 Vim 按键，F1 列出全部快捷键，输入名字（含拼音首字母）直接跳过去。Alt+Space 打开超级输入框；自定义动作和 Dolphin 服务菜单会进右键菜单，规则能在新文件出现时自动执行。
+- **键盘就能做完。** 快捷键可改，支持 Vim 按键，F1 列出全部快捷键，输入名字（全拼、拼音首字母都行）直接跳过去。Alt+Space 打开超级输入框；自定义动作和 Dolphin 服务菜单会进右键菜单，规则能在新文件出现时自动执行。
 - **融入 Linux 桌面，而不是另起一套。** 支持 GTK 书签、UDisks2 存储设备（含解锁加密盘）、SMB / WebDAV / SFTP / FTP / NFS 网络位置与局域网浏览、以管理员身份打开文件夹、桌面主题、默认应用与终端调用，还能接管系统的文件选择框。
 - **常用细节可以自己定。** 隐藏文件、启动位置、会话恢复、语言、界面字号、终端、GPU 偏好、文件校验和快捷键都可以在设置中调整。属性窗口支持目录统计和权限修改。
 
@@ -147,7 +147,7 @@ bennu --version
 
 ```bash
 sudo pacman -S --needed base-devel git rust cargo pkgconf \
-  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxkbcommon wayland xdg-utils
+  acl alsa-lib dav1d fontconfig glib2 libjpeg-turbo libnotify libxcb libxkbcommon libxkbcommon-x11 wayland xdg-utils
 ```
 
 克隆仓库，构建并运行：
@@ -208,17 +208,7 @@ Windows、macOS 和 X11 不保证可用。
 
 如果某个操作不符合你的习惯，或在特定发行版、桌面环境中无法工作，欢迎提交 [Issue](https://github.com/nsjsv/Bennu/issues)。提供复现步骤、预期结果、实际结果和相关日志，会让问题更容易定位。
 
-代码改动可以通过 [Pull Request](https://github.com/nsjsv/Bennu/pulls) 提交。
-
-### AI 辅助提交说明
-
-如果 PR 中的代码主要由 AI 生成，或经过 AI 大量辅助修改，请在标题中加上 `[AI]`：
-
-```text
-[AI] 修复文件搜索刷新问题
-```
-
-只用 AI 做少量解释、资料查询或辅助排查时，不需要添加该标识。
+代码改动可以通过 [Pull Request](https://github.com/nsjsv/Bennu/pulls) 提交，请先看[参与说明](CONTRIBUTING.zh-CN.md)。可以用 AI 写，在标题前标上 `[AI]` 就行。
 
 ## 支持项目
 
@@ -232,4 +222,4 @@ Bennu 免费开源。如果它帮到了你，可以在[爱发电](https://afdian
 
 感谢 [LinuxDo](https://linux.do/) 社区的交流与反馈。
 
-文件和文件夹图标来自 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT 许可，见[许可证](crates/bennu-theme/assets/icons/material/LICENSE.md)）。界面图标，以及设置里可以换回的单色文件图标，来自 [Lucide](https://lucide.dev/)（ISC 许可，见[许可证](crates/bennu-theme/assets/icons/lucide/LICENSE.md)）。
+文件和文件夹图标来自 [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)（MIT 许可，见[许可证](crates/bennu-theme/assets/icons/material/LICENSE.md)）。界面图标，以及设置里可以换回的单色文件图标，来自 [Lucide](https://lucide.dev/)（ISC 许可，见[许可证](crates/bennu-theme/assets/icons/lucide/LICENSE.md)）。验证 LocalSend 设备时的图标来自 [Material Icons](https://github.com/google/material-design-icons)（Apache 2.0 许可，见[许可证](crates/bennu-theme/assets/icons/verification/LICENSE.md)）。

@@ -28,7 +28,7 @@ pub mod media;
 pub mod mime;
 pub mod mount_table;
 pub mod ops;
-pub mod pinyin_initials;
+pub mod pinyin;
 pub mod scan;
 mod seven_zip_job;
 pub mod seven_zip_password;
@@ -42,6 +42,7 @@ pub mod type_ahead;
 pub mod type_family;
 pub mod volume;
 pub mod watch;
+pub mod whole_file;
 
 pub use archive::{
     create_archive_with_controls_and_progress, create_archive_with_progress,
@@ -59,7 +60,7 @@ pub use archive_listing::{
     list_archive_members, list_archive_members_with_format, sniff_archive_extraction_format,
     ArchiveListingEntry,
 };
-pub use archive_progress::{ArchiveEntryProgress, ArchiveProgress};
+pub use archive_progress::ArchiveProgress;
 pub use archive_vfs::{
     archive_path_identity, extract_archive_members_with_controls_and_progress,
     materialize_archive_member_for_open, real_directory_outside_archive,
@@ -84,8 +85,9 @@ pub use entry::{
     LinkTarget,
 };
 pub use entry_naming::{
-    entry_name_candidates, entry_name_with_suffix, entry_stem, validate_entry_name,
-    EntryNameCandidates, EntryNameKind, InvalidEntryName, ENTRY_NAME_LAST_CANDIDATE_NUMBER,
+    entry_name_candidates, entry_name_with_suffix, entry_stem, hidden_sibling_path,
+    validate_entry_name, EntryNameCandidates, EntryNameKind, InvalidEntryName,
+    ENTRY_NAME_LAST_CANDIDATE_NUMBER, ENTRY_NAME_MAX_BYTES,
 };
 pub use extended_attributes::AttributeAccessError;
 pub use external_tools::ExternalTool;
@@ -99,13 +101,16 @@ pub use media::{
 pub use ops::{
     available_conversion_encoders, batch_rename_paths, convert_file_with_controls, copy_path,
     copy_path_with_options, create_directory, create_empty_file, create_file_with_contents,
-    delete_path_permanently, locate_media_tool, media_duration, rename_entry, AudioChannelSpec,
-    AudioTargetFormat, BatchRenameItem, CompletedBatchRename, ConversionEncoderAvailability,
+    delete_path_permanently, locate_media_tool, media_facts, preview_conversion, rename_entry,
+    AudioChannelSpec, AudioEncoder, AudioTargetFormat, BatchRenameItem, Carry, ChromaSampling,
+    ColorRange, ColorSpace, CompletedBatchRename, ConversionEncoderAvailability, ConversionPreview,
     ConversionQualityPreset, ConversionRequest, ConversionTarget, ConvertedFile, CopyProgress,
-    FileOperationControls, FileOperationRunState, FileTransferOptions, ImageTargetFormat,
-    MediaEdits, OutputLocation, PhotoMetadata, ProgressSender, QualitySpec, ResizeSpec,
-    TransferConflictStrategy, TrimRange, UnrestoredEntry, VideoRotation, VideoSound,
-    VideoTargetFormat,
+    Crop, Deinterlace, Dimensions, EncodeTuning, ExtraArgs, ExtraArgsError, FastStart,
+    FileOperationControls, FileOperationRunState, FileTransferOptions, FilterStrength, Flip,
+    FrameHandling, ImageCompression, ImageTargetFormat, JpegScan, Loudness, MediaEdits, MediaFacts,
+    OutputLocation, Passes, PhotoMetadata, ProgressSender, QualitySpec, RateControl, ResizeSpec,
+    Scaler, ToneMap, TrackChoice, TransferConflictStrategy, TrimRange, UnrestoredEntry,
+    VideoEncoder, VideoEncoderTraits, VideoRotation, VideoSound, VideoTargetFormat,
 };
 pub use ops::{
     copy_without_photo_location, create_directory_at_available_name,
@@ -118,8 +123,9 @@ pub use ops::{
     LeftoverEntry, RestoredGatheredEntries, SymbolicLinkRequest,
 };
 pub use ops::{
-    move_path_with_options, SpaceShortage, TransferOperation, TransferRequest,
-    TransferStrategyEngine, TransferSurvey, TransferTally,
+    move_path_with_options, refuse_mounts_inside, rename_to_free_name, MovedSources, SpaceShortage,
+    TransferOperation, TransferRequest, TransferStrategyEngine, TransferSurvey, TransferTally,
+    WrittenFilesystems,
 };
 pub use ops::{
     CopiedTarget, MetadataKind, MetadataLossSample, MetadataLossSummary, METADATA_LOSS_SAMPLE_LIMIT,
@@ -144,8 +150,8 @@ pub use transfer_conflict::{
 };
 pub use trash_bin::{
     delete_trash_entry, empty_trash, empty_trash_with_cancellation, restore_trash_entry,
-    scan_trash, scan_trash_with_cancellation, trash_path, TrashEntry, TrashRestoreEntry, TrashScan,
-    TrashVerificationBatch,
+    scan_trash, scan_trash_with_cancellation, trash_path, trash_paths, TrashEntry,
+    TrashRestoreEntry, TrashScan, TrashVerificationBatch,
 };
 pub use type_family::{type_family_by_name, TypeFamily};
 pub use volume::{volume_usage, VolumeUsage};

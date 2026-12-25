@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
+use crate::task::Task;
 use file_core::TransferConflictStrategy;
-use iced::Task;
 
 use crate::app::FileBrowser;
 use crate::commands::{check_transfer_conflicts_command, expand_transfer_conflict_merges_command};
@@ -54,7 +54,6 @@ impl FileBrowser {
         }
 
         self.dismiss_global_error();
-        self.context_menu = None;
         self.operation_queue.close_panel();
         self.transfer_conflict = Some(TransferConflictState {
             mode,
@@ -289,7 +288,7 @@ mod tests {
     }
 
     fn queued_copy_transfers(browser: &FileBrowser) -> Vec<QueuedTransfer> {
-        match &browser.operation_queue.tasks()[0].operation {
+        match &*browser.operation_queue.tasks()[0].operation {
             file_operations::QueuedFileOperation::Copy { transfers, .. } => transfers.clone(),
             other => panic!("expected a copy, got {other:?}"),
         }
