@@ -23,6 +23,8 @@ pub struct Paragraph {
     text: String,
     /// 按换行符分开的每一行在整段字里从哪个字节开始。
     starts: Vec<usize>,
+    /// 这每一行排出来从多高开始：问某几个字、某一截高度在哪，直接到那一行，不从头数（[`Self::rows`]）。
+    tops: Vec<f32>,
     width: f32,
     height: f32,
     line_height: f32,
@@ -59,16 +61,29 @@ pub struct Caret {
     pub height: f32,
 }
 
+/// 段落建好时整段都排过（没给高度，排版库不会只排一截）。
+const LAID: &str = "整段都排好了";
+
 impl Paragraph {
+    /// 收到最宽那一行那么宽（[`Self::width`]）：从右往左写的行靠着折行的那条右边排，放进按内容宽的框里会画到框外面去。
+    pub fn hug(&mut self, system: &mut TextSystem) {
+        if self.buffer.layout_runs().any(|run| run.rtl) {
+            self.resize(system, self.width);
+        }
+    }
+
     /// 每行在 `width` 宽里居中（空着的提示、出错的说明用）。不重新折行：`width` 不能比排的时候窄。
     pub fn center_lines(&mut self, system: &mut TextSystem, width: f32) {
-        let fonts = system.fonts();
         for line in &mut self.buffer.lines {
             line.set_align(Some(cosmic_text::Align::Center));
         }
+        self.resize(system, width.max(self.width));
+    }
+
+    fn resize(&mut self, system: &mut TextSystem, width: f32) {
+        let fonts = system.fonts();
         // 比最宽那行多一点点：浮点误差不让最宽那行折下来。
-        self.buffer
-            .set_size(fonts, Some(width.max(self.width) + 0.01), None);
+        self.buffer.set_size(fonts, Some(width + 0.01), None);
         self.buffer.shape_until_scroll(fonts, false);
     }
 }
@@ -117,14 +132,19 @@ impl TextSystem {
             buffer = self.shape(&text, &starts, &pieces, metrics, width);
         }
         let (mut widest, mut bottom) = (0.0_f32, 0.0_f32);
-        for run in buffer.layout_runs() {
-            widest = widest.max(run.line_w);
-            bottom = bottom.max(run.line_top + run.line_height);
+        let mut tops = Vec::with_capacity(starts.len());
+        for line in &buffer.lines {
+            tops.push(bottom);
+            for row in line.layout_opt().expect(LAID) {
+                widest = widest.max(row.w);
+                bottom += row.line_height_opt.unwrap_or(metrics.line_height);
+            }
         }
         Paragraph {
             buffer,
             text,
             starts,
+            tops,
             width: widest,
             height: bottom.max(metrics.line_height),
             line_height: metrics.line_height,
@@ -527,30 +547,109 @@ impl Paragraph {
         })
     }
 
-    /// `range` 那几段字在每个排出来的行上占的地方（物理像素，相对段落左上角）：铺选中的底色、
-    /// 画拼字的下划线用。选到行尾换行处的那一行留一点宽度，看得出连着下一行。
-    pub fn spans(&self, range: Range<usize>) -> Vec<Rect> {
-        if range.is_empty() {
-            return Vec::new();
-        }
-        let (start, end) = (self.cursor(range.start), self.cursor(range.end));
-        self.buffer
-            .layout_runs()
-            .filter_map(|run| {
-                let (x, width) = run.highlight(start, end)?;
-                let width = if width < 1.0 {
-                    self.line_height / 3.0
-                } else {
-                    width
-                };
-                Some(Rect::new(
-                    x.round() as i32,
-                    run.line_top.round() as i32,
-                    width.round() as i32,
-                    self.line_height as i32,
-                ))
+    /// 按换行符分的第 `lines` 行各自排出来的几行，位置和 [`Buffer::layout_runs`] 给的一样：那个只能从第一行数起。
+    fn rows(&self, lines: Range<usize>) -> impl Iterator<Item = LayoutRun<'_>> {
+        let usual = self.buffer.metrics().line_height;
+        lines.flat_map(move |line_i| {
+            let line = &self.buffer.lines[line_i];
+            let rtl = line.shape_opt().expect(LAID).rtl;
+            let mut bottom = self.tops[line_i];
+            line.layout_opt().expect(LAID).iter().map(move |row| {
+                let (line_top, line_height) = (bottom, row.line_height_opt.unwrap_or(usual));
+                bottom += line_height;
+                let centered = (line_height - row.max_ascent - row.max_descent) / 2.0;
+                LayoutRun {
+                    line_i,
+                    text: line.text(),
+                    rtl,
+                    glyphs: &row.glyphs,
+                    line_y: line_top + centered + row.max_ascent,
+                    line_top,
+                    line_height,
+                    line_w: row.w,
+                }
             })
-            .collect()
+        })
+    }
+
+    /// 从多高到多高（相对段落的上沿，可以伸到段落外面）之间排着的那几行，从第几个字节到第几个。
+    pub fn letters_in(&self, heights: Range<f32>) -> Range<usize> {
+        let tops = &self.tops;
+        // 上沿在段落上面的从第一行起。
+        let first = tops.partition_point(|top| *top <= heights.start).max(1) - 1;
+        let mut below = self.rows(first..tops.len());
+        let start = below.find(|run| run.line_top + run.line_height > heights.start);
+        let last = tops.partition_point(|top| *top < heights.end);
+        let above = self.rows(last.max(1) - 1..last);
+        let end = above.take_while(|run| run.line_top < heights.end).last();
+        let letters = |run: &LayoutRun<'_>| run.glyphs.iter().map(|glyph| glyph.start).min();
+        start.map_or(self.text.len(), |run| {
+            self.starts[run.line_i] + letters(&run).unwrap_or(0)
+        })..end.map_or(0, |run| self.starts[run.line_i] + row_end(&run))
+    }
+
+    /// `range` 那几段字在每个排出来的行上占的地方（物理像素，相对段落左上角）：铺选中的底色、
+    /// 画拼字的下划线用。左右两个方向的字混着时一行可能有几截。一行里只选到行尾换行处、折行吃掉的空格时留一点宽度，
+    /// 看得出连着下一行。
+    pub fn spans(&self, range: Range<usize>) -> Vec<Rect> {
+        let mut spans = Vec::new();
+        let lines = self.cursor(range.start).line..self.cursor(range.end).line + 1;
+        let mut runs = self.rows(lines).peekable();
+        while let Some(run) = runs.next() {
+            let start = self.starts[run.line_i];
+            let within = range.start.max(start) - start..range.end.max(start) - start;
+            // 挨着的字并成一截。
+            let mut stretches: Vec<(f32, f32)> = Vec::new();
+            for cluster in letters(&run) {
+                let covered = within.start.max(cluster[0].start)..within.end.min(cluster[0].end);
+                if covered.is_empty() {
+                    continue;
+                }
+                let edges =
+                    [covered.start, covered.end].map(|index| edge(run.text, cluster, index));
+                let (left, right) = (edges[0].min(edges[1]), edges[0].max(edges[1]));
+                match stretches.last_mut() {
+                    Some((from, to)) if left <= *to + 0.5 && right >= *from - 0.5 => {
+                        (*from, *to) = (from.min(left), to.max(right));
+                    }
+                    _ => stretches.push((left, right)),
+                }
+            }
+            if stretches.is_empty() {
+                // 这一行最后一个字和下一行第一个字之间：换行符、折行吃掉的空格。
+                let end = start + row_end(&run);
+                let next = match runs.peek().filter(|next| next.line_i == run.line_i) {
+                    Some(next) => {
+                        start
+                            + next
+                                .glyphs
+                                .iter()
+                                .map(|glyph| glyph.start)
+                                .min()
+                                .unwrap_or(0)
+                    }
+                    None => self.starts.get(run.line_i + 1).copied().unwrap_or(end),
+                };
+                if range.start.max(end) < range.end.min(next) {
+                    let at = caret_x(&run, end - start);
+                    stretches.push((at, at));
+                }
+            }
+            for (left, right) in stretches {
+                let (left, mut right) = (left.round() as i32, right.round() as i32);
+                if left == right {
+                    right += (self.line_height / 3.0).round() as i32;
+                }
+                let top = run.line_top.round() as i32;
+                spans.push(Rect::from_edges(
+                    left,
+                    top,
+                    right,
+                    top + self.line_height as i32,
+                ));
+            }
+        }
+        spans
     }
 
     /// 离 `(x, y)` 最近的字和字之间的位置（相对段落左上角）。
@@ -564,26 +663,14 @@ impl Paragraph {
     /// 光标放在 `byte` 前面时那一道竖线在哪。折行处的位置算在下一行的开头。
     pub fn caret(&self, byte: usize) -> Caret {
         let cursor = self.cursor(byte);
-        let runs: Vec<LayoutRun<'_>> = self
-            .buffer
-            .layout_runs()
-            .filter(|run| run.line_i == cursor.line)
-            .collect();
-        let caret = |x: f32, run: &LayoutRun<'_>| Caret {
-            x,
-            top: run.line_top,
-            height: self.line_height,
-        };
+        let runs: Vec<LayoutRun<'_>> = self.rows(cursor.line..cursor.line + 1).collect();
         for (index, run) in runs.iter().enumerate() {
-            let last = index + 1 == runs.len();
-            let end = run.glyphs.last().map_or(0, |glyph| glyph.end);
-            if cursor.index < end || last {
-                let x = run
-                    .glyphs
-                    .iter()
-                    .find(|glyph| glyph.start >= cursor.index)
-                    .map_or(run.line_w, |glyph| glyph.x);
-                return caret(x, run);
+            if cursor.index < row_end(run) || index + 1 == runs.len() {
+                return Caret {
+                    x: caret_x(run, cursor.index),
+                    top: run.line_top,
+                    height: self.line_height,
+                };
             }
         }
         Caret {
@@ -624,6 +711,50 @@ impl Paragraph {
             .get(line + 1)
             .map_or(self.text.len(), |next| next - 1);
         self.starts[line]..end
+    }
+}
+
+/// 排出来的一行到这一行字的第几个字节：左右两个方向的字混着时，最右边的不一定是最后一个。
+fn row_end(run: &LayoutRun<'_>) -> usize {
+    run.glyphs.iter().map(|glyph| glyph.end).max().unwrap_or(0)
+}
+
+/// 这一行的字，按排出来的先后；叠在别的字上面的符号、一个字拆成的几个字形在一起。
+fn letters<'a>(run: &LayoutRun<'a>) -> impl Iterator<Item = &'a [LayoutGlyph]> {
+    run.glyphs.chunk_by(|one, next| one.start == next.start)
+}
+
+/// 光标放在这一行字的第 `index` 个字节前面时的横坐标：后面那个字开头的那边，后面没有字了是最后一个字结尾的那边。
+fn caret_x(run: &LayoutRun<'_>, index: usize) -> f32 {
+    let next = letters(run).filter(|cluster| cluster[0].end > index);
+    let next = next.min_by_key(|cluster| cluster[0].start);
+    match next.or_else(|| letters(run).max_by_key(|cluster| cluster[0].end)) {
+        Some(cluster) => edge(run.text, cluster, index),
+        None => run.line_w,
+    }
+}
+
+/// `text` 的第 `index` 个字节在 `cluster` 里的横坐标：从左往右写的开头在左边，从右往左写的在右边；几个字连写成一个的
+/// 按个数平分。
+fn edge(text: &str, cluster: &[LayoutGlyph], index: usize) -> f32 {
+    let (left, right) = cluster
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(left, right), glyph| {
+            (left.min(glyph.x), right.max(glyph.x + glyph.w))
+        });
+    let (start, end) = (cluster[0].start, cluster[0].end);
+    let part = if index <= start {
+        0.0
+    } else if index >= end {
+        1.0
+    } else {
+        let starts = text[start..end].grapheme_indices(true);
+        let starts: Vec<usize> = starts.map(|(at, _)| start + at).collect();
+        starts.partition_point(|at| *at < index) as f32 / starts.len() as f32
+    };
+    match cluster[0].level.is_rtl() {
+        true => right - (right - left) * part,
+        false => left + (right - left) * part,
     }
 }
 

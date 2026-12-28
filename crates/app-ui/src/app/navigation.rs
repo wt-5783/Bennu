@@ -9,11 +9,10 @@ use super::global_error::GlobalErrorSource;
 use super::FileBrowser;
 use crate::commands::{load_directory_command, reload_expanded_directory_command};
 use crate::model::{
-    empty_directory_entry_snapshot, pane_entry, BrowserLocation, BrowserPaneId, BrowserViewMode,
-    DirectoryCollectionPhase, DirectoryEntrySnapshot, DirectoryLoadRequest,
-    DirectoryLoadingPlaceholder, DirectoryLoadingPlaceholderEntry, DirectoryOrderPhase, EntryEdit,
-    ExpandedDirectory, ExpandedDirectoryLoadRequest, HistoryEntry, ListingSource, Message,
-    NavigationMode,
+    empty_directory_entry_snapshot, pane_entry, AwaitedEntries, BrowserLocation, BrowserPaneId,
+    BrowserViewMode, DirectoryCollectionPhase, DirectoryEntrySnapshot, DirectoryLoadRequest,
+    DirectoryOrderPhase, EntryEdit, ExpandedDirectory, ExpandedDirectoryLoadRequest, HistoryEntry,
+    ListingSource, Message, NavigationMode,
 };
 use crate::startup_trace;
 /// 「上一级」的目的地，按当前位置的种类分。
@@ -34,6 +33,15 @@ impl FileBrowser {
         self.pane_by_id_mut(pane_id)
             .expect("a directory load starts in an existing pane")
             .begin_directory_load(path)
+    }
+
+    /// 窗格还在等 `request` 的回信。回信在路上时窗格可能收掉了、去了别处、又重读了一次：收信的先问这一句，
+    /// 不等了的丢掉；往下的都信窗格在、列着的就是请求的那个目录。
+    pub(super) fn directory_load_is_current(&self, request: &DirectoryLoadRequest) -> bool {
+        self.pane_by_id(request.pane_id).is_some_and(|pane| {
+            request.generation == pane.directory_load_generation
+                && pane.tab().current_directory() == Some(request.path.as_path())
+        })
     }
 
     #[cfg(test)]
@@ -67,12 +75,10 @@ impl FileBrowser {
         request: DirectoryLoadRequest,
         batch: DirectoryDiscoveryBatch,
     ) -> Task<Message> {
-        let Some(pane) = self.pane_by_id(request.pane_id) else {
+        if !self.directory_load_is_current(&request) {
             return Task::none();
-        };
-        let options = pane
-            .tab()
-            .listing_options(&self.options, &self.folder_sorts, &request.path);
+        }
+        let options = self.listing_options(request.pane_id, &request.path);
         let mut entries = batch
             .entries
             .iter()
@@ -82,14 +88,7 @@ impl FileBrowser {
 
         let pane = self
             .pane_by_id_mut(request.pane_id)
-            .expect("刚刚还在的窗格");
-        if !directory_load_request_matches_pane(
-            &request,
-            pane.tab().current_directory(),
-            pane.directory_load_generation,
-        ) {
-            return Task::none();
-        }
+            .expect("the load request matched this pane");
         // 分批只用来填从空开始的列表；刷新中的完整列表等结果落地整体替换，
         // 往上追加会让新旧条目重复出现、计数翻倍。
         if !pane.tab().directory_collection_phase.is_discovering() {
@@ -98,7 +97,6 @@ impl FileBrowser {
         let appended = entries.len();
         let old_revision = pane.tab().entries.revision();
         pane.tab_mut().entries.make_mut().extend(entries);
-        pane.directory_loading_placeholder = None;
         self.follow_discovery_batch(request.pane_id, old_revision, appended);
         Task::none()
     }
@@ -143,21 +141,15 @@ impl FileBrowser {
         replacement: Option<EntryEdit>,
         root_groups: Option<crate::root_groups::RootGroupKeys>,
     ) -> Task<Message> {
+        if !self.directory_load_is_current(&request) {
+            return Task::none();
+        }
         let pane_id = request.pane_id;
         let sort_options = self.listing_options(pane_id, &path);
         let is_active = pane_id == self.active_pane_id();
-        let Some(pane) = self.pane_by_id_mut(pane_id) else {
-            return Task::none();
-        };
-        if !directory_load_request_matches_pane(
-            &request,
-            pane.tab().current_directory(),
-            pane.directory_load_generation,
-        ) {
-            return Task::none();
-        }
-
-        pane.directory_loading_placeholder = None;
+        let pane = self
+            .pane_by_id_mut(pane_id)
+            .expect("the load request matched this pane");
         let tab = pane.tab_mut();
         tab.location = BrowserLocation::Directory(path.clone());
         tab.entries = entries.clone();
@@ -195,10 +187,10 @@ impl FileBrowser {
         if self.tab().directory_order_phase.is_ready() {
             startup_trace::mark_once("initial_directory_ready");
         }
-        let command = self.focus_created_entry_for_rename();
         self.clamp_pane_viewports(&[pane_id]);
+        let awaited = self.look_for_awaited_entries();
         Task::batch([
-            command,
+            awaited,
             folder_sizes,
             self.schedule_thumbnail_refresh_for_pane(pane_id),
             self.schedule_visible_list_directory_summaries_for_pane(pane_id),
@@ -210,7 +202,6 @@ impl FileBrowser {
     pub(crate) fn navigate_to(&mut self, path: PathBuf, mode: NavigationMode) -> Task<Message> {
         let came_out_of = self.came_out_of(&path);
         self.cancel_address_editing();
-        let loading_placeholder = self.capture_directory_loading_placeholder();
         let tab = self.tab_mut();
         if mode == NavigationMode::RecordHistory {
             // 回收站不进历史：从回收站出来不记它。
@@ -232,7 +223,6 @@ impl FileBrowser {
         self.set_entries(empty_directory_entry_snapshot());
         let pane = self.pane_mut();
         pane.reset_directory_view();
-        pane.directory_loading_placeholder = loading_placeholder;
         self.clear_selection_context();
         self.retract_global_error(GlobalErrorSource::DirectoryLoad);
         self.follow_terminal_panel_directory();
@@ -298,11 +288,6 @@ impl FileBrowser {
             .trash_refresh
             .snapshot()
             .map(|snapshot| snapshot.entries.clone());
-        let loading_placeholder = if cached_entries.is_some() {
-            None
-        } else {
-            self.capture_directory_loading_placeholder()
-        };
         let tab = self.tab_mut();
         if mode == NavigationMode::RecordHistory {
             if let Some(previous) = tab.history_entry() {
@@ -332,7 +317,6 @@ impl FileBrowser {
         self.set_entries(displayed_entries);
         let pane = self.pane_mut();
         pane.reset_directory_view();
-        pane.directory_loading_placeholder = loading_placeholder;
         pane.cancel_directory_load();
         self.clear_selection_context();
         self.retract_global_error(GlobalErrorSource::DirectoryLoad);
@@ -496,46 +480,6 @@ impl FileBrowser {
         pane_entry(&tab.entries, &tab.expanded_directories, path)
     }
 
-    fn capture_directory_loading_placeholder(&self) -> Option<DirectoryLoadingPlaceholder> {
-        let tab = self.tab();
-        if tab.view_mode() != BrowserViewMode::List || tab.entries.is_empty() {
-            return None;
-        }
-
-        let row_height = crate::list_view::list_row_height(self.user_config.list_view_density);
-        let pane = self.pane_view(self.active_pane_id())?;
-        let layout = crate::transfer_placeholder_view::list_row_layout(self, pane, row_height);
-        let range = pane
-            .list_viewport
-            .map(|viewport| {
-                layout.range_for_viewport(
-                    crate::list_view::LIST_HEADER_HEIGHT,
-                    viewport.offset_y,
-                    viewport.height,
-                    crate::list_view::LIST_OVERSCAN_ROWS,
-                )
-            })
-            .unwrap_or_else(|| {
-                layout.initial_range(crate::list_view::list_initial_rows(
-                    self.main_window_height,
-                    self.user_config.list_view_density,
-                ))
-            });
-        // 条纹照抄正在显示的那份行流，换目录时这几行的颜色不跳。
-        let entries = (range.start..range.end)
-            .filter_map(|row| match layout.row(pane, row)? {
-                crate::transfer_placeholder_view::ListTransferRow::Entry { visible, .. } => {
-                    Some(DirectoryLoadingPlaceholderEntry {
-                        entry: visible.entry.clone(),
-                    })
-                }
-                _ => None,
-            })
-            .collect();
-
-        Some(DirectoryLoadingPlaceholder { entries })
-    }
-
     /// 换位置时清掉依附于旧选择的交互状态（拖拽、悬停、菜单、重命名……）。
     /// 选择本身属于标签，由调用方在标签上清。
     pub(super) fn clear_selection_context(&mut self) {
@@ -557,6 +501,8 @@ impl FileBrowser {
         self.pending_keyboard_column_focus = None;
         self.preview_engine.clear_preview();
         self.renaming = None;
+        let awaited = &mut self.tab_mut().awaited;
+        awaited.take_if(|awaited| matches!(awaited, AwaitedEntries::Rename(_)));
     }
 }
 
@@ -581,14 +527,6 @@ pub(super) fn directory_order_phase_after_collection(
             direction: options.sort_direction,
         }
     }
-}
-
-fn directory_load_request_matches_pane(
-    request: &DirectoryLoadRequest,
-    current_directory: Option<&Path>,
-    generation: u64,
-) -> bool {
-    request.generation == generation && current_directory == Some(request.path.as_path())
 }
 
 /// 往上级走时刚出来的地方：列表、图标里是途经的那个子文件夹，到了上级选中它；多栏里那串栏

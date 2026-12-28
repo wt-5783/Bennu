@@ -5,7 +5,7 @@ use crate::commands::{
     sidebar_devices_command, sidebar_locations_command, startup_session_plan_command,
     state_database_command,
 };
-use crate::config::UserConfig;
+use crate::config::{SettingsPersistence, UserConfig};
 use crate::model::{
     FolderSorts, LoadedStateDatabase, Message, SidebarLocation, StartupEnvironment,
     StartupSessionPlan, StartupSessionPlanRequest, StartupSessionSource,
@@ -32,7 +32,6 @@ impl FileBrowser {
         let home = startup_environment.home;
         self.system_language = startup_environment.system_language;
         let state_database_path = startup_environment.state_database_path;
-        let rendering_environment_status = startup_environment.rendering_environment_status;
         let settings_recoveries = startup_environment.settings_recoveries;
 
         let start_search_service = self.apply_loaded_user_config(startup_environment.user_config);
@@ -43,10 +42,6 @@ impl FileBrowser {
             }
         }
         self.home_dir = home.clone();
-        self.pending_renderer_restart_environment = rendering_environment_status
-            .restart_required
-            .then_some(rendering_environment_status.environment);
-        self.restart_notice_visible = self.pending_renderer_restart_environment.is_some();
         let configured_favorites = self.user_config.sidebar_favorites.clone();
         self.sidebar_locations = vec![home_sidebar_location(&home)];
         let explicit_startup_session = self
@@ -104,7 +99,11 @@ impl FileBrowser {
         self.sidebar_locations = sidebar_locations;
         if let Some(favorites) = imported_favorites {
             self.user_config.sidebar_favorites = Some(favorites);
-            self.persist_user_preferences_command()
+            match self.user_preferences_persistence {
+                SettingsPersistence::Writable => self.persist_user_preferences_command(),
+                // 不是用户改的：存不了也不用再说，启动时已经说过为什么了。
+                SettingsPersistence::Blocked(_) => Task::none(),
+            }
         } else {
             Task::none()
         }
@@ -140,7 +139,13 @@ impl FileBrowser {
                 ]);
             }
             Err(error) => {
-                self.show_global_error(tr!("Failed to open the state database: %1", error));
+                match self.user_preferences_persistence {
+                    SettingsPersistence::Writable => {
+                        self.show_global_error(tr!("Failed to open the state database: %1", error))
+                    }
+                    // 设置就在这个库里，读它的时候已经说了，还说了设置存不进去。
+                    SettingsPersistence::Blocked(_) => {}
+                }
                 if self.awaited_previous_session().is_some() {
                     let home_dir = self.home_dir.clone();
                     return self

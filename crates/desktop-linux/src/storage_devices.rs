@@ -98,6 +98,8 @@ impl StorageDeviceMountState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageDevice {
     pub id: StorageDeviceId,
+    /// 分区自己的编号：重启后系统可能把两块盘的名字（`sda`、`sdb`）对调，编号不变。没有的是 `None`。
+    pub uuid: Option<String>,
     pub label: String,
     pub device_path: Option<PathBuf>,
     pub filesystem_type: String,
@@ -469,8 +471,11 @@ fn storage_device_from_row(
     let can_mount = !matches!(row.content, RowContent::NoFilesystem);
 
     let can_unmount = mount_state.is_mounted();
+    // 读不到按没有算：只是侧栏的先后改按系统给的名字记，不为它让整张列表读不出来。
+    let uuid = Some(prop_string(block, "IdUUID")).filter(|uuid| !uuid.is_empty());
     Some(StorageDevice {
         id: StorageDeviceId::UdisksObject(row.id.to_string()),
+        uuid,
         label,
         device_path,
         filesystem_type,
@@ -731,6 +736,7 @@ mod tests {
     fn provider_merge_keeps_both_successful_sources() {
         let local = StorageDevice {
             id: StorageDeviceId::UdisksObject("disk".to_owned()),
+            uuid: None,
             label: "Disk".to_owned(),
             device_path: Some(PathBuf::from("/dev/sdb1")),
             filesystem_type: "vfat".to_owned(),
@@ -746,6 +752,7 @@ mod tests {
         };
         let portable = StorageDevice {
             id: StorageDeviceId::GvfsVolume("activation:mtp://phone/".to_owned()),
+            uuid: None,
             label: "Phone".to_owned(),
             device_path: None,
             filesystem_type: "GVfs".to_owned(),
@@ -770,6 +777,7 @@ mod tests {
     fn provider_merge_keeps_successful_devices_when_other_provider_fails() {
         let device = StorageDevice {
             id: StorageDeviceId::UdisksObject("disk".to_owned()),
+            uuid: None,
             label: "Disk".to_owned(),
             device_path: Some(PathBuf::from("/dev/sdb1")),
             filesystem_type: "vfat".to_owned(),
@@ -858,6 +866,7 @@ mod tests {
         usb_block.insert("PreferredDevice".into(), owned_bytes(b"/dev/sdb1\0"));
         usb_block.insert("IdType".into(), OwnedValue::from(Str::from("exfat")));
         usb_block.insert("IdLabel".into(), OwnedValue::from(Str::from("MY_USB")));
+        usb_block.insert("IdUUID".into(), OwnedValue::from(Str::from("1234-ABCD")));
         usb_block.insert("Size".into(), OwnedValue::from(64_000_000_000u64));
         let mut usb_fs = InterfaceProperties::new();
         usb_fs.insert(
@@ -947,6 +956,10 @@ mod tests {
         enc_block.insert("HintIgnore".into(), OwnedValue::from(false));
         enc_block.insert("Drive".into(), owned_path(&drive_path));
         enc_block.insert("Device".into(), owned_bytes(b"/dev/sdc1\0"));
+        enc_block.insert(
+            "IdUUID".into(),
+            OwnedValue::from(Str::from("luks-backing-uuid")),
+        );
         let mut enc_iface = InterfaceProperties::new();
         enc_iface.insert("CleartextDevice".into(), owned_path(&clear_path));
         objects.insert(
@@ -962,6 +975,10 @@ mod tests {
         clear_block.insert("CryptoBackingDevice".into(), owned_path(&enc_path));
         clear_block.insert("IdType".into(), OwnedValue::from(Str::from("btrfs")));
         clear_block.insert("IdLabel".into(), OwnedValue::from(Str::from("Vault")));
+        clear_block.insert(
+            "IdUUID".into(),
+            OwnedValue::from(Str::from("btrfs-cleartext-uuid")),
+        );
         clear_block.insert("Size".into(), OwnedValue::from(128u64));
         let mut clear_fs = InterfaceProperties::new();
         clear_fs.insert(
@@ -982,12 +999,14 @@ mod tests {
         let devices = storage_devices_from_managed_objects(&objects, &test_user());
         assert_eq!(devices.len(), 3);
         assert_eq!(devices[0].label, "Data");
+        assert_eq!(devices[0].uuid, None);
         assert_eq!(
             devices[0].mount_state,
             StorageDeviceMountState::Mounted(vec![PathBuf::from("/mnt/data")])
         );
 
         assert_eq!(devices[1].label, "MY_USB");
+        assert_eq!(devices[1].uuid.as_deref(), Some("1234-ABCD"));
         assert!(devices[1].is_removable);
         assert!(devices[1].can_power_off);
         assert_eq!(devices[1].removal, Some(StorageDeviceRemoval::SafelyRemove));
@@ -999,6 +1018,7 @@ mod tests {
             devices[2].id,
             StorageDeviceId::UdisksObject(enc_path.to_string())
         );
+        assert_eq!(devices[2].uuid.as_deref(), Some("luks-backing-uuid"));
         assert_eq!(devices[2].label, "Vault");
         assert_eq!(devices[2].filesystem_type, "btrfs");
         assert!(devices[2].is_removable);

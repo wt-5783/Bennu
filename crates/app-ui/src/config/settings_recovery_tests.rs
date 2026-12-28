@@ -146,6 +146,30 @@ fn an_unopenable_database_uses_defaults_and_blocks_saving() {
     ));
 }
 
+/// 库坏了：换一份新的，设置照样存得进去，告诉用户坏的那份在哪。
+#[test]
+fn a_damaged_database_is_replaced_and_settings_can_be_saved_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("state.sqlite");
+    fs::write(&database, [7; 4096]).unwrap();
+
+    let Some(replaced @ SettingsRecovery::DatabaseReplaced { .. }) =
+        replace_damaged_state_database(&database)
+    else {
+        panic!("expected the database to be replaced");
+    };
+
+    assert_eq!(
+        load_user_config_from_sources(default_app_config(), &database, None).recovery,
+        None
+    );
+    assert_eq!(
+        SettingsPersistence::for_source(&[replaced], SettingsSource::Preferences),
+        SettingsPersistence::Writable
+    );
+    assert_eq!(replace_damaged_state_database(&database), None);
+}
+
 /// 数据库文件只读：照样能读，写不进去。
 fn make_read_only(database: &Path) {
     fs::set_permissions(database, fs::Permissions::from_mode(0o444)).unwrap();
@@ -351,15 +375,28 @@ fn an_unparseable_config_file_is_backed_up_and_reset() {
     let directory = tempfile::tempdir().unwrap();
     let original = "rendering_backend = \"gpu\"\n[[broken";
     let path = config_file_with(directory.path(), original);
+    assert_reset_with_a_backup(&path, original.as_bytes());
+}
 
-    let loaded = app_config::load_and_repair_app_config_at(&path);
+/// 用别的编码存过（中文注释存成 GBK）：和语法坏了一样，备份原样的字节再重来。
+#[test]
+fn a_config_file_that_is_not_utf8_is_backed_up_and_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = config_file_with(directory.path(), "");
+    let original = b"# \xc9\xe8\xd6\xc3\nrendering_backend = \"gpu\"\n";
+    fs::write(&path, original).unwrap();
+    assert_reset_with_a_backup(&path, original);
+}
+
+fn assert_reset_with_a_backup(path: &Path, original: &[u8]) {
+    let loaded = app_config::load_and_repair_app_config_at(path);
 
     let (reset, backup) = app_config_restored(loaded.recovery);
     assert_eq!(reset, ResetSettings::All);
-    assert_eq!(config_backups(directory.path()), [backup.clone()]);
-    assert_eq!(fs::read_to_string(backup).unwrap(), original);
+    assert_eq!(config_backups(path.parent().unwrap()), [backup.clone()]);
+    assert_eq!(fs::read(backup).unwrap(), original);
     assert_eq!(loaded.config, default_app_config());
-    let reloaded = app_config::load_and_repair_app_config_at(&path);
+    let reloaded = app_config::load_and_repair_app_config_at(path);
     assert_eq!(reloaded.recovery, None);
 }
 
@@ -513,10 +550,8 @@ fn the_probe_cache_never_rewrites_an_unparseable_config_file() {
     let path = config_file_with(directory.path(), "[[broken");
 
     let saved = renderer_probe_cache::save_renderer_probe_cache_at(&path, &probe_cache_record());
-    let cleared = renderer_probe_cache::clear_renderer_probe_cache_at(&path);
 
     assert!(saved.is_err());
-    assert!(cleared.is_err());
     assert_eq!(fs::read_to_string(&path).unwrap(), "[[broken");
     assert!(config_backups(directory.path()).is_empty());
 }
@@ -539,12 +574,6 @@ fn the_probe_cache_writes_only_its_own_section() {
         renderer_probe_cache::load_renderer_probe_cache_at(&path),
         Some(probe_cache_record())
     );
-
-    renderer_probe_cache::clear_renderer_probe_cache_at(&path).unwrap();
-
-    let document = config_document(&path);
-    assert!(!document.contains_key("renderer_probe_cache"));
-    assert_eq!(document["rendering_backend"].as_str(), Some("quantum"));
 }
 
 #[test]

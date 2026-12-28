@@ -16,7 +16,6 @@ use crate::model::{
     BrowserTabSession, BrowserViewMode, ClassifiedStartupSession, ColumnBrowserViewport,
     LoadedStateDatabase, StartupEnvironment, StartupSessionPlanRequest, StartupSessionSource,
 };
-use crate::startup_rendering::{StartupRenderingEnvironment, StartupRenderingEnvironmentStatus};
 
 fn startup_environment(
     home: PathBuf,
@@ -30,11 +29,6 @@ fn startup_environment(
         folder_sorts: Ok(Vec::new()),
         settings_recoveries: Vec::new(),
         state_database_path,
-        rendering_environment_status: StartupRenderingEnvironmentStatus::ready(
-            StartupRenderingEnvironment::fast_default(
-                crate::startup_rendering::StartupRenderingBackend::Gl,
-            ),
-        ),
     }
 }
 
@@ -52,7 +46,9 @@ fn explicit_launch_request(
         .iter()
         .map(|path| OsString::from(path.as_os_str()))
         .collect::<Vec<_>>();
-    match parse_arguments(arguments, current_directory).expect("parse explicit paths") {
+    match parse_arguments(arguments, || Ok(current_directory.to_path_buf()))
+        .expect("parse explicit paths")
+    {
         CommandLineAction::Launch(request) => request,
         _ => panic!("expected launch request"),
     }

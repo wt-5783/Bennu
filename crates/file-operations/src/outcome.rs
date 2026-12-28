@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bennu_localization::{tr_in, UiLanguage};
 use file_core::{
@@ -91,13 +92,18 @@ pub enum FileOperationOutcome {
     },
     /// 不可重放的复制(例如目标冲突按 Replace/Merge 处理)也走这里而不是
     /// `NoHistory`,否则完成提示所需的 `metadata_loss` 会随之丢失。
+    ///
+    /// `left_behind` 是没算做成、目标那边却多出来的（源都还在，原来也没有）：放了一半的文件夹，移动时还没删源的
+    /// 整份。撤销把它们收进回收站，别的部分撤不撤得了都一样。
     Copy {
         transfers: Vec<CompletedTransfer>,
+        left_behind: Vec<PathBuf>,
         history_eligibility: FileOperationHistoryEligibility,
         metadata_loss: MetadataLossSummary,
     },
     Move {
         transfers: Vec<CompletedTransfer>,
+        left_behind: Vec<PathBuf>,
         history_eligibility: FileOperationHistoryEligibility,
         metadata_loss: MetadataLossSummary,
     },
@@ -304,7 +310,7 @@ fn metadata_loss_warning(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Landing {
     /// 生成、放到、改成的这些条目（第一项所在的文件夹打开，同一文件夹里的都选中）。
-    Entries(Vec<PathBuf>),
+    Entries(Arc<[PathBuf]>),
     /// 进了回收站。
     Trash,
     /// 没有能看的：永久删除了、清空了回收站、执行了命令。
@@ -338,7 +344,7 @@ impl FileOperationOutcome {
         if entries.is_empty() {
             Landing::Nowhere
         } else {
-            Landing::Entries(entries)
+            Landing::Entries(entries.into())
         }
     }
 }

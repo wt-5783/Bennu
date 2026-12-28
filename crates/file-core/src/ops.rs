@@ -2,7 +2,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 
 use crate::FileError;
 
@@ -33,7 +32,7 @@ pub use convert::{
 mod entry_removal;
 mod rename_noreplace;
 pub(crate) use entry_moves::{
-    move_to_available_name, move_without_replacing, SystemEntryFilesystem,
+    move_to_available_name, move_without_replacing, no_replace_rename_error, SystemEntryFilesystem,
 };
 pub use entry_removal::refuse_mounts_inside;
 pub(crate) use entry_removal::remove_entry_blocking;
@@ -47,7 +46,7 @@ pub use batch_rename::{batch_rename_paths, BatchRenameItem, CompletedBatchRename
 pub use copy::{
     copy_path, copy_path_with_options, move_path_with_options, CopiedTarget, CopyProgress,
     FileOperationControls, FileOperationRunState, FileTransferOptions, MovedSources,
-    ProgressSender, TransferConflictStrategy, WrittenFilesystems,
+    ProgressSender, StoppedTransfer, TransferConflictStrategy, WrittenFilesystems,
 };
 pub use entry_creation::{
     create_directory_at_available_name, create_empty_file_at_available_name,
@@ -66,6 +65,7 @@ pub use transfer_strategy::{
     copy_regular_file_payload, ficlone_supported, PayloadCopyOutcome, PayloadCopyStrategy,
     RegularFilePayloadCopy, TransferStrategyEngine,
 };
+pub(crate) use transfer_survey::refuse_without_space;
 pub use transfer_survey::{
     SpaceShortage, TransferOperation, TransferRequest, TransferSurvey, TransferTally,
 };
@@ -93,47 +93,6 @@ pub async fn create_directory(path: impl AsRef<Path>) -> Result<PathBuf, FileErr
             path: path.clone(),
             source,
         })?;
-    Ok(path)
-}
-
-pub async fn create_empty_file(path: impl AsRef<Path>) -> Result<PathBuf, FileError> {
-    let path = path.as_ref().to_path_buf();
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .await
-        .map_err(|source| FileError::CreateFile {
-            path: path.clone(),
-            source,
-        })?;
-    Ok(path)
-}
-
-pub async fn create_file_with_contents(
-    path: impl AsRef<Path>,
-    contents: impl AsRef<[u8]>,
-) -> Result<PathBuf, FileError> {
-    let path = path.as_ref().to_path_buf();
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .await
-        .map_err(|source| FileError::CreateFile {
-            path: path.clone(),
-            source,
-        })?;
-    file.write_all(contents.as_ref())
-        .await
-        .map_err(|source| FileError::CreateFile {
-            path: path.clone(),
-            source,
-        })?;
-    file.flush().await.map_err(|source| FileError::CreateFile {
-        path: path.clone(),
-        source,
-    })?;
     Ok(path)
 }
 

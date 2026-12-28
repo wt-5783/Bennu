@@ -36,6 +36,7 @@ pub mod sort;
 pub mod tags;
 mod tar_job;
 pub mod text_encoding;
+mod tool_names;
 pub mod transfer_conflict;
 pub mod trash_bin;
 pub mod type_ahead;
@@ -87,7 +88,7 @@ pub use entry::{
 pub use entry_naming::{
     entry_name_candidates, entry_name_with_suffix, entry_stem, hidden_sibling_path,
     validate_entry_name, EntryNameCandidates, EntryNameKind, InvalidEntryName,
-    ENTRY_NAME_LAST_CANDIDATE_NUMBER, ENTRY_NAME_MAX_BYTES,
+    ENTRY_NAME_LAST_CANDIDATE_NUMBER,
 };
 pub use extended_attributes::AttributeAccessError;
 pub use external_tools::ExternalTool;
@@ -100,10 +101,10 @@ pub use media::{
 };
 pub use ops::{
     available_conversion_encoders, batch_rename_paths, convert_file_with_controls, copy_path,
-    copy_path_with_options, create_directory, create_empty_file, create_file_with_contents,
-    delete_path_permanently, locate_media_tool, media_facts, preview_conversion, rename_entry,
-    AudioChannelSpec, AudioEncoder, AudioTargetFormat, BatchRenameItem, Carry, ChromaSampling,
-    ColorRange, ColorSpace, CompletedBatchRename, ConversionEncoderAvailability, ConversionPreview,
+    copy_path_with_options, create_directory, delete_path_permanently, locate_media_tool,
+    media_facts, preview_conversion, rename_entry, AudioChannelSpec, AudioEncoder,
+    AudioTargetFormat, BatchRenameItem, Carry, ChromaSampling, ColorRange, ColorSpace,
+    CompletedBatchRename, ConversionEncoderAvailability, ConversionPreview,
     ConversionQualityPreset, ConversionRequest, ConversionTarget, ConvertedFile, CopyProgress,
     Crop, Deinterlace, Dimensions, EncodeTuning, ExtraArgs, ExtraArgsError, FastStart,
     FileOperationControls, FileOperationRunState, FileTransferOptions, FilterStrength, Flip,
@@ -128,7 +129,8 @@ pub use ops::{
     WrittenFilesystems,
 };
 pub use ops::{
-    CopiedTarget, MetadataKind, MetadataLossSample, MetadataLossSummary, METADATA_LOSS_SAMPLE_LIMIT,
+    CopiedTarget, MetadataKind, MetadataLossSample, MetadataLossSummary, StoppedTransfer,
+    METADATA_LOSS_SAMPLE_LIMIT,
 };
 pub use scan::{
     discover_directory_with_progress, is_hidden_name, revealed_hidden_entries, scan_directory,
@@ -136,8 +138,8 @@ pub use scan::{
     DirectoryScanBatch, FileError, ScanOptions, ScanWarning,
 };
 pub use sort::{
-    compare_entries, compare_names, sort_discovered_entry_indices, sort_entries,
-    sort_entry_indices, sort_is_ready, SortDirection, SortField,
+    compare_entries, compare_names, sort_by_standing, sort_discovered_entry_indices, sort_entries,
+    sort_entry_indices, sort_is_ready, SortDirection, SortField, SortStanding,
 };
 pub use tags::{
     apply_tag_edits, change_tags, read_tags, tag_in_scope, tag_key, tag_levels, Tag,

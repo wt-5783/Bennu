@@ -29,11 +29,12 @@ use super::super::transfer_metadata::{apply_transfer_metadata, preserve_transfer
 use super::super::transfer_object::{
     inspect_transfer_source, TransferSourceKind, TransferSourceObject,
 };
-use super::nesting::ensure_replacement_outlives_the_target;
+use super::nesting::{ensure_replacement_outlives_the_target, ensure_target_is_another_item};
 use super::source_removal::{MovedSources, SourceAfterPlacement};
+use super::swapping::{discard_staged, swap_in};
 use super::{
     copy_symbolic_link_to_target, CopiedTarget, FileOperationControls, ProgressSender,
-    TransferConflictStrategy,
+    StoppedTransfer, TransferConflictStrategy,
 };
 
 pub(super) struct Placement<'a> {
@@ -102,13 +103,18 @@ pub(super) async fn resolve_destination(
                 .map(|path| Some(Destination::Fresh(path)))
         }
         TransferConflictStrategy::Replace => {
+            ensure_target_is_another_item(to, source_metadata, &target_metadata)?;
             ensure_replacement_outlives_the_target(from, to, source_metadata, &target_metadata)
                 .await?;
             Ok(Some(Destination::Replace(to.to_path_buf())))
         }
-        TransferConflictStrategy::Merge => Ok((source_metadata.is_dir()
-            && target_metadata.is_dir())
-        .then(|| Destination::MergeInto(to.to_path_buf()))),
+        TransferConflictStrategy::Merge => {
+            if !source_metadata.is_dir() || !target_metadata.is_dir() {
+                return Ok(None);
+            }
+            ensure_target_is_another_item(to, source_metadata, &target_metadata)?;
+            Ok(Some(Destination::MergeInto(to.to_path_buf())))
+        }
     }
 }
 
@@ -118,7 +124,7 @@ pub(super) async fn place(
     source_object: &TransferSourceObject,
     conflict_strategy: TransferConflictStrategy,
     placement: &mut Placement<'_>,
-) -> Result<CopiedTarget, FileError> {
+) -> Result<CopiedTarget, StoppedTransfer> {
     match destination {
         Destination::Fresh(to) => {
             place_fresh(from, to, source_object, conflict_strategy, placement).await
@@ -142,7 +148,7 @@ async fn place_fresh(
     source_object: &TransferSourceObject,
     conflict_strategy: TransferConflictStrategy,
     placement: &mut Placement<'_>,
-) -> Result<CopiedTarget, FileError> {
+) -> Result<CopiedTarget, StoppedTransfer> {
     let kind = EntryNameKind::of_metadata(&source_object.metadata);
     match &source_object.kind {
         TransferSourceKind::RegularFile => {
@@ -158,9 +164,7 @@ async fn place_fresh(
         TransferSourceKind::SymbolicLink { .. } => {
             let mut to = to;
             let lost = loop {
-                match copy_symbolic_link_to_target(from, &to, source_object, placement.controls)
-                    .await
-                {
+                match copy_symbolic_link_to_target(from, &to, source_object).await {
                     // 定名之后才有人占了这个名字：「保留两者」换下一个可用的。
                     Err(FileError::Copy { source, .. })
                         if source.kind() == io::ErrorKind::AlreadyExists
@@ -193,11 +197,17 @@ async fn place_fresh(
                 (Some((moved, inside)), Ok(_)) => moved.tree_placed(from, inside),
                 (Some((moved, inside)), Err(_)) => moved.tree_interrupted(inside),
             }
-            Ok(CopiedTarget {
-                target: Some(to),
-                metadata_loss: placed?,
-                leftover_backup: None,
-            })
+            match placed {
+                Ok(metadata_loss) => Ok(CopiedTarget {
+                    target: Some(to),
+                    metadata_loss,
+                    leftover_backup: None,
+                }),
+                Err(error) => Err(StoppedTransfer {
+                    error,
+                    unfinished: Some(to),
+                }),
+            }
         }
     }
 }
@@ -209,7 +219,7 @@ async fn place_replacing(
     to: PathBuf,
     source_object: &TransferSourceObject,
     placement: &mut Placement<'_>,
-) -> Result<CopiedTarget, FileError> {
+) -> Result<CopiedTarget, StoppedTransfer> {
     let target_metadata = fs::symlink_metadata(&to)
         .await
         .map_err(|source| copy_error(from, &to, source))?;
@@ -220,7 +230,7 @@ async fn place_replacing(
             TransferSourceKind::RegularFile => {
                 write_part_at(from, &part, source_object, placement).await
             }
-            _ => copy_symbolic_link_to_target(from, &part, source_object, placement.controls).await,
+            _ => copy_symbolic_link_to_target(from, &part, source_object).await,
         }
         .map_err(|error| reported_at_final_name(error, &part, &to))?;
         discarding_part_on_failure(&part, async {
@@ -244,9 +254,27 @@ async fn place_replacing(
         TransferConflictStrategy::Fail,
         &mut placement.recording_into(staged.as_ref().map(|(_, staged)| staged)),
     )
-    .await
-    .map_err(|error| reported_at_final_name(error, &part, &to))?;
-    let backup = swap_in(from, &part, &to).await?;
+    .await;
+    let placed = match placed {
+        Ok(placed) => placed,
+        Err(StoppedTransfer { error, unfinished }) => {
+            return Err(StoppedTransfer {
+                error: reported_at_final_name(error, &part, &to),
+                // 没有就是连它都没建出来：那个名字下有东西也不是自己的。
+                unfinished: match unfinished {
+                    Some(part) => discard_staged(part).await,
+                    None => None,
+                },
+            });
+        }
+    };
+    let backup = match swap_in(from, &part, &to).await {
+        Ok(backup) => backup,
+        Err(error) => {
+            let unfinished = discard_staged(part).await;
+            return Err(StoppedTransfer { error, unfinished });
+        }
+    };
     if let Some((moved, staged)) = staged {
         moved.absorb_swapped_in(staged, &part, &to);
     }
@@ -255,20 +283,6 @@ async fn place_replacing(
         metadata_loss: placed.metadata_loss.rebased(&part, &to),
         leftover_backup: delete_path_permanently(&backup).await.err(),
     })
-}
-
-/// 新的已经完整放在 `part`：旧的挪成同目录下的隐藏备份，新的改成正式名，返回备份在哪。
-/// 新的改不过去时把旧的挪回来，两样都还在。换不进去时报的是“复制 `from` 到 `to`”，不报中间的临时名。
-async fn swap_in(from: &Path, part: &Path, to: &Path) -> Result<PathBuf, FileError> {
-    let backup = first_available_entry_path(&backup_path(to), EntryNameKind::Directory).await?;
-    rename_without_replacing(to, &backup)
-        .await
-        .map_err(|error| copy_error(from, to, error.into_io_error()))?;
-    if let Err(error) = rename_without_replacing(part, to).await {
-        let _ = rename_without_replacing(&backup, to).await;
-        return Err(copy_error(from, to, error.into_io_error()));
-    }
-    Ok(backup)
 }
 
 /// 目录树：根已经在了（新建的，或合并时已有的）。`root_source` 是新建根的源，最后给它补元数据；
@@ -527,7 +541,8 @@ async fn place_child(
                     source_after,
                 },
             ))
-            .await?;
+            .await
+            .map_err(|stopped| stopped.error)?;
             Ok(PlacedChild::Leaf(placed.metadata_loss))
         }
     }
@@ -678,11 +693,6 @@ async fn discarding_part_on_failure<T>(
 /// 显示隐藏文件时仍认得出是哪个文件、没写完。
 fn part_path(to: &Path) -> PathBuf {
     hidden_sibling_path(to, ".part")
-}
-
-/// 替换时旧目标挪去的地方：同目录下的隐藏名，删掉之前出了事用户还找得到。
-pub(super) fn backup_path(to: &Path) -> PathBuf {
-    hidden_sibling_path(to, ".replaced")
 }
 
 fn single_entry(target: PathBuf, lost: BTreeSet<MetadataKind>) -> CopiedTarget {

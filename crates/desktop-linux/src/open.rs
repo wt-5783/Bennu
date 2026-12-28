@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
+use bennu_subprocess::outside_command;
 use thiserror::Error;
 use tokio::process::Command;
 
 use crate::gio_runtime::GioRuntimeError;
+use crate::program_scope::spawn_in_own_scope;
 use crate::terminal_emulators::{terminal_launcher, TerminalChoice};
 
 const XDG_OPEN: &str = "xdg-open";
@@ -65,7 +67,7 @@ pub enum UrlOpenError {
 }
 
 pub async fn open_url(url: &str) -> Result<(), UrlOpenError> {
-    let status = Command::new(XDG_OPEN)
+    let status = Command::from(outside_command(XDG_OPEN))
         .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -98,12 +100,12 @@ pub async fn open_terminal_at_directory(
             terminal: terminal.clone(),
         }
     })?;
-    launcher
-        .directory_command(&directory)
-        .spawn()
-        .map_err(|source| OpenError::TerminalSpawn {
+    let mut command = launcher.directory_command(&directory);
+    spawn_in_own_scope(&mut command, &launcher.application, &[]).map_err(|source| {
+        OpenError::TerminalSpawn {
             path: directory,
             source,
-        })?;
+        }
+    })?;
     Ok(())
 }

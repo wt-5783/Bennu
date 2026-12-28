@@ -22,6 +22,7 @@ use super::frame::WindowFrame;
 use super::output::{Drawable, Framed, Output, Sent};
 use super::popups::Popups;
 use crate::parent::{modal_blockers, own_parent};
+use crate::wakeup::Armed;
 
 /// 窗口要收的事件。
 fn events() -> EventMask {
@@ -58,7 +59,7 @@ pub(crate) struct X11Window {
     pub(crate) next_frame: Instant,
     pub(crate) frame_timer: Option<RegistrationToken>,
     /// 按应用要求定好的唤醒时刻。
-    pub(crate) wakeup: Option<(Instant, RegistrationToken)>,
+    pub(crate) wakeup: Armed,
     /// 定时器到点了、露出来了：下一次有机会就画一帧，不管应用说要不要。
     pub(crate) woken: bool,
     previous_frame: Duration,
@@ -504,13 +505,13 @@ impl Client {
             .frame
             .decorated()
             .map(|decorated| Framed { decorated, regions });
-        // 有外框时窗口上有透明的阴影和圆角，不管应用的窗口底是什么都要按透明度混。
+        // 外面留了一圈时窗口上有透明的阴影和圆角，不管应用的窗口底是什么都要按透明度混。
         let drawable = Drawable {
             xid: top.xid,
             gc: top.gc,
             size: top.frame.outer,
             origin: (0, 0),
-            translucent: framed.is_some() || top.backdrop() != Backdrop::Opaque,
+            translucent: top.frame.margin > 0 || top.backdrop() != Backdrop::Opaque,
         };
         let sent =
             top.output

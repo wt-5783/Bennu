@@ -193,6 +193,8 @@ pub enum TextKind {
     Heading(u8),
     ListItem {
         depth: usize,
+        /// 写在哪个符号后面：几段字都和头一段对齐，后几段不画符号也照它往里缩。
+        behind: ListMarker,
     },
     Quote {
         depth: usize,
@@ -217,7 +219,7 @@ pub struct CodeLine {
 pub enum Block {
     Text {
         kind: TextKind,
-        /// 列表项的符号，不算能搜的文字。
+        /// 列表项的符号，不算能搜的文字；列表项里第二段起没有。
         marker: Option<ListMarker>,
         content: Unit,
     },

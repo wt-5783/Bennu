@@ -239,11 +239,16 @@ impl Glows {
         }
     }
 
-    /// 选中的那一段没变，只是换到了别的格（[`List::carries_selection`]）：那一块还是它的，贴着条目走。
+    /// 选中的那一段没变，只是换到了别的格（[`List::carries_selection`]）：那一块还是它的，贴着条目走。选中刚换、
+    /// 还没排过版的，各块还在再早的选中那里：不是这一段的不动，等排版时对上。
     pub(super) fn carry(&mut self, old: &Selection, new: &Selection) {
-        let (from, to) = (old.ranges()[0].start, new.ranges()[0].start);
+        let (from, to) = (&old.ranges()[0], new.ranges()[0].start);
         for block in &mut self.blocks {
-            block.items = block.items.start + to - from..block.items.end + to - from;
+            let start = block.items.start.max(from.start);
+            let end = block.items.end.min(from.end);
+            if start < end {
+                block.items = start - from.start + to..end - from.start + to;
+            }
         }
     }
 
@@ -295,7 +300,6 @@ impl Glows {
 
     /// 现在各块的样子：（key、内容里的范围、浓淡、是不是悬停那块）。
     fn looks(&self, unit: (f64, f64)) -> Vec<(u64, Rect, u8, Shade)> {
-        // 淡出中的垫在最下面：选中的底是换上去的（[`PaintCx::lay`]），盖在上面会把下面实的那块挖淡。
         self.leaving
             .iter()
             .chain(&self.blocks)
@@ -465,9 +469,10 @@ impl<S: 'static> List<S> {
                 blocks.push((block, fresh.pop().expect("刚看过有一段")));
             }
         }
+        // 看得见的里没多出哪一段就不用：一行都露不出来时也没有「看得见的那几行外面」。
         let source = changed
             .flatten()
-            .filter(|source| *source < self.count)
+            .filter(|source| !fresh.is_empty() && *source < self.count)
             .map(|source| {
                 match blocks
                     .iter()
@@ -816,7 +821,7 @@ impl<S: 'static> Widget<S> for Glow {
             Shade::Hover => {
                 painter.fill_rounded_rect(rect, radius, palette.state_layer(HOVER_LAYER * alpha))
             }
-            Shade::Selected => cx.lay(painter, rect, radius, palette.accent_soft.faded(alpha)),
+            Shade::Selected => cx.lay(painter, rect, radius, palette.accent_soft, alpha),
             Shade::Drop => paint_drop_target(painter, cx, rect, radius, alpha),
         }
     }

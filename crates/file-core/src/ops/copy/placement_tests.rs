@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 
+use super::super::swapping::{backup_path, not_swapped, put_back};
 use super::*;
 use crate::ops::copy::{
     copy_path_with_options, move_path_with_options, FileTransferOptions, MovedSources,
@@ -27,7 +28,7 @@ async fn move_whole(
     from: &Path,
     to: &Path,
     conflict_strategy: TransferConflictStrategy,
-) -> Result<CopiedTarget, FileError> {
+) -> Result<CopiedTarget, StoppedTransfer> {
     let mut controls = FileOperationControls::running(CancellationToken::new());
     let written = Arc::new(WrittenFilesystems::default());
     let moved = MovedSources::new(written.clone());
@@ -252,7 +253,7 @@ async fn replacing_swaps_in_the_new_item_and_leaves_nothing_behind() {
     }
 }
 
-/// 替换时新内容没写完就失败：旧目标一点不动，写了一半的新内容留在 `.part` 里。
+/// 替换时新内容没写完就失败：旧目标一点不动，写了一半的新内容删掉；别人的、上次留下的 `.part` 不碰。
 #[tokio::test]
 async fn a_failed_replacement_leaves_the_old_target_alone() {
     let directory = tempdir().unwrap();
@@ -267,6 +268,9 @@ async fn a_failed_replacement_leaves_the_old_target_alone() {
     let target = directory.path().join("target");
     std::fs::create_dir(&target).unwrap();
     std::fs::write(target.join("old"), b"old").unwrap();
+    let leftover = directory.path().join(".target.part");
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::write(leftover.join("kept"), b"kept").unwrap();
 
     let copied =
         copy_path_with_options(&source, &target, options(TransferConflictStrategy::Replace)).await;
@@ -276,9 +280,33 @@ async fn a_failed_replacement_leaves_the_old_target_alone() {
     )
     .unwrap();
 
-    assert!(copied.is_err());
+    assert!(copied.unwrap_err().unfinished.is_none());
     assert_eq!(names(&target), ["old"]);
-    assert!(directory.path().join(".target.part").is_dir());
+    assert_eq!(names(&leftover), ["kept"]);
+    assert_eq!(
+        names(directory.path()),
+        [".target.part", "source", "target"]
+    );
+}
+
+/// 换到一半有人又占了那个名字：旧的挪不回去，用户得知道它在哪。
+#[tokio::test]
+async fn an_old_item_that_cannot_go_back_is_reported_where_it_is() {
+    let root = tempdir().unwrap();
+    let album = root.path().join("album");
+    let backup = backup_path(&album);
+    std::fs::create_dir(&backup).unwrap();
+    std::fs::write(&album, b"someone else").unwrap();
+
+    let error = not_swapped(FileError::Cancelled, put_back(&backup, &album).await);
+
+    let FileError::EntryMovesIncomplete { unrestored, .. } = error else {
+        panic!("unexpected error: {error:?}");
+    };
+    assert_eq!(unrestored[0].original, album);
+    assert_eq!(unrestored[0].current, backup);
+    assert!(backup.is_dir());
+    assert_eq!(std::fs::read(&album).unwrap(), b"someone else");
 }
 
 #[tokio::test]
@@ -465,7 +493,7 @@ async fn a_replacing_move_across_filesystems_removes_the_source_after_the_swap()
     assert_eq!(names(elsewhere.path()), ["folder"]);
 }
 
-/// 跨盘移动替换一个文件夹，放进 `.part` 放到一半出错：已经放进 `.part` 的源一样不删，旧目标不动。
+/// 跨盘移动替换一个文件夹，放进 `.part` 放到一半出错：源一样不少，旧目标不动，放了一半的删掉。
 #[tokio::test]
 async fn a_replacing_move_that_fails_before_the_swap_keeps_the_whole_source() {
     let here = tempdir().unwrap();
@@ -496,11 +524,7 @@ async fn a_replacing_move_that_fails_before_the_swap_keeps_the_whole_source() {
     assert_eq!(std::fs::read(source.join("a")).unwrap(), b"new a");
     assert!(source.join("sub/locked").is_dir());
     assert_eq!(names(&target), ["old"]);
-    assert_eq!(
-        std::fs::read(elsewhere.path().join(".folder.part/a")).unwrap(),
-        b"new a",
-        "what was already placed stays in the part folder"
-    );
+    assert_eq!(names(elsewhere.path()), ["folder"]);
 }
 
 /// 同一目录的子项同时放：树完整、目录时间照样在所有后代放完之后才补；
@@ -543,7 +567,8 @@ async fn children_placed_side_by_side_finish_the_tree() {
     let again = directory.path().join("again");
     let failed = copy_path_with_options(&source.join("b"), &again, parallel()).await;
     std::fs::set_permissions(source.join("b/3"), std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(failed.is_err());
+    // 放了一半的那个文件夹报出去，调用方好收走。
+    assert_eq!(failed.unwrap_err().unfinished.as_ref(), Some(&again));
     for name in names(&again) {
         if let Some(index) = name
             .strip_prefix('.')
@@ -609,7 +634,13 @@ async fn a_link_never_replaces_what_it_points_to() {
         let moved = move_whole(&link, target, TransferConflictStrategy::Replace).await;
         for refused in [copied, moved] {
             assert!(
-                matches!(refused, Err(FileError::InvalidInput { .. })),
+                matches!(
+                    refused,
+                    Err(StoppedTransfer {
+                        error: FileError::InvalidInput { .. },
+                        unfinished: None
+                    })
+                ),
                 "{link:?}: {refused:?}"
             );
         }
@@ -671,7 +702,8 @@ async fn one_source_that_cannot_be_removed_does_not_keep_the_others() {
         std::fs::set_permissions(folder.join("locked"), writable).unwrap();
     }
 
-    assert!(matches!(moved, Err(FileError::Delete { path, .. }) if path.ends_with("locked/b")));
+    let error = moved.unwrap_err().error;
+    assert!(matches!(error, FileError::Delete { path, .. } if path.ends_with("locked/b")));
     assert_eq!(names(&source), ["locked"]);
     assert_eq!(names(&target), ["a", "locked"]);
     assert_eq!(std::fs::read(target.join("locked/b")).unwrap(), b"b");

@@ -2,19 +2,16 @@
 //! 跟着换；跨块选字、复制；太宽的表格折行。表格控件（`table`）每列一样宽、按列对齐，太宽时横着滚，竖着的滚轮照样
 //! 滚外面的页。
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use tondo::accesskit::Role;
-use tondo::{
-    Application, Axis, InputEvent, Key, KeyInput, Modifiers, PointerButton, Rect, ScrollDelta, Size,
-};
+use tondo::{Application, InputEvent, Key, KeyInput, Modifiers, PointerButton, Rect, Size};
 
 use super::harness::Harness;
-use crate::markdown::Document;
-use crate::{
-    column, container, markdown, paragraph, scroll, space, table, Align, App, Element, Length,
-    TextBlock, Tone, WindowId, MAIN_WINDOW,
-};
+use crate::markdown::{Document, MarkdownView};
+use crate::{column, container, markdown, scroll, App, Element, Tone, WindowId, MAIN_WINDOW};
 
 const SAMPLE: &str = "# Title\n\n\
 Some **bold**, *italic*, `code`, ~~gone~~ and [a link](https://x.y). 中文*斜体*也有。\n\n\
@@ -93,22 +90,6 @@ fn texts<A: App>(harness: &mut Harness<A>) -> Vec<String> {
     parts(harness)
         .into_iter()
         .map(|(_, text, _, _)| text)
-        .collect()
-}
-
-/// 树上能选的段落（表格控件的格子），按出现的先后：（字，范围）。
-fn blocks<A: App>(harness: &Harness<A>) -> Vec<(String, Rect)> {
-    let tree = harness.tree();
-    tree.collect(|widget| widget.as_any().is::<TextBlock>())
-        .into_iter()
-        .map(|id| {
-            let block = tree
-                .widget(id)
-                .as_any()
-                .downcast_ref::<TextBlock>()
-                .expect("刚按类型找到");
-            (block.content().to_owned(), tree.bounds(id))
-        })
         .collect()
 }
 
@@ -226,68 +207,6 @@ fn a_wide_table_wraps_its_cells_instead_of_running_off_the_page() {
     );
 }
 
-/// 一张两列的表放在比它窄的页里，下面垫一块高的，页能竖着滚。
-struct Sheet;
-
-impl App for Sheet {
-    fn view(&self, _window: WindowId) -> Element<Self> {
-        let cell = |text: &str| -> Element<Self> { paragraph(text).width(Length::Hug).into() };
-        let rows = vec![
-            vec![cell("a"), cell("1")],
-            vec![cell("a-much-longer-name.txt"), cell("22")],
-        ];
-        scroll(column![
-            table(vec![cell("Name"), cell("Size")], rows).align(vec![Align::Start, Align::End]),
-            space(0.0, 600.0),
-        ])
-        .into()
-    }
-}
-
-#[test]
-fn table_columns_line_up_and_a_wide_table_scrolls_sideways() {
-    let mut harness = Harness::new(Sheet, 160, 200);
-    harness.settle();
-    let at = |harness: &Harness<Sheet>, wanted: &str| {
-        blocks(harness)
-            .into_iter()
-            .find(|(text, _)| text == wanted)
-            .map(|(_, rect)| rect)
-            .expect("有这一格")
-    };
-    let (name, short, long) = (
-        at(&harness, "Name"),
-        at(&harness, "a"),
-        at(&harness, "a-much-longer-name.txt"),
-    );
-    assert!(name.x == short.x && short.x == long.x, "第一列靠左对齐");
-    let (size, one, two) = (at(&harness, "Size"), at(&harness, "1"), at(&harness, "22"));
-    assert!(
-        size.right() == one.right() && one.right() == two.right(),
-        "第二列靠右对齐"
-    );
-    assert!(size.x > long.right(), "第二列从第一列最宽的那格右边开始");
-
-    // 横着滚：表格里的格子一起往左挪，页不动。
-    harness.send(InputEvent::Scroll {
-        x: 40.0,
-        y: f64::from(name.y + 4),
-        axis: Axis::Horizontal,
-        delta: ScrollDelta::Steps(1.0),
-    });
-    harness.settle();
-    let moved = at(&harness, "Name");
-    assert!(
-        moved.x < name.x && moved.y == name.y,
-        "表格横着滚了：{name:?} → {moved:?}"
-    );
-
-    // 竖着滚轮在表格上照样滚外面的页。
-    harness.wheel(40.0, f64::from(name.y + 4), 1.0);
-    harness.settle();
-    assert!(at(&harness, "Name").y < name.y, "页往上滚了");
-}
-
 #[test]
 fn a_formatted_paragraph_selects_and_copies_as_plain_text() {
     let mut harness = reader("Some **bold** and `code` here\n", 360, 120);
@@ -351,4 +270,44 @@ fn a_markdown_selection_spreads_and_its_ends_slide() {
     });
     harness.settle();
     assert!(selection(&harness).ends_with("paragraph here"));
+}
+
+/// 键盘交给了文章：它比一屏高，已经占满了这一屏，不为了露出末尾滚到底。
+#[test]
+fn an_article_taller_than_the_page_is_not_scrolled_when_it_takes_the_keyboard() {
+    struct Previewed(Arc<Document>, Rc<Cell<bool>>);
+    impl App for Previewed {
+        fn view(&self, _window: WindowId) -> Element<Self> {
+            let article = Element::from(markdown(Arc::clone(&self.0)));
+            scroll(column![article.keyboard_target()].padding(4)).into()
+        }
+
+        fn take_keyboard(&mut self, _window: WindowId) -> bool {
+            self.1.take()
+        }
+    }
+    let document = Arc::new(Document::parse(&"\n\nwords".repeat(12)));
+    for scrolled in [0.0, 2.0] {
+        let wants = Rc::new(Cell::new(false));
+        let app = Previewed(Arc::clone(&document), Rc::clone(&wants));
+        let mut harness = Harness::new(app, 400, 200);
+        harness.settle();
+        harness.wheel(200.0, 100.0, scrolled);
+        harness.settle();
+        let article = |harness: &Harness<Previewed>| {
+            harness.runtime.bounds_of::<MarkdownView>(MAIN_WINDOW)[0]
+        };
+        let before = article(&harness);
+        assert!(before.height > 300 && before.bottom() > 210, "{before:?}");
+        harness.send(InputEvent::Key(KeyInput {
+            key: Key::Function(5),
+            text: None,
+            modifiers: Modifiers::default(),
+        }));
+        wants.set(true);
+        let mut requests = tondo::WindowRequests::default();
+        harness.runtime.window_requests(MAIN_WINDOW, &mut requests);
+        harness.frames(60);
+        assert_eq!(article(&harness), before, "滚了 {scrolled} 格");
+    }
 }

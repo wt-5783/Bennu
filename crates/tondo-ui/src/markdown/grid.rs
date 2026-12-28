@@ -109,7 +109,8 @@ impl Grid {
             let mut laid = Vec::with_capacity(columns);
             for (column, (cell_text, spans, weight)) in row_cells.iter().enumerate() {
                 let inner = widths[column] - 2.0 * pad_x;
-                let paragraph = shape(shaper, cell_text, spans, TextSize::Body, *weight, inner);
+                let mut paragraph = shape(shaper, cell_text, spans, TextSize::Body, *weight, inner);
+                paragraph.hug(shaper.text);
                 let align = alignments.get(column).copied().unwrap_or_default();
                 let x = edges[column] + pad_x + align.offset(inner, paragraph.width()).round();
                 starts.push(start);
@@ -211,10 +212,21 @@ impl Grid {
         start..start + self.cells[cell].paragraph.text().len()
     }
 
+    /// 从多高到多高（相对块的上沿）之间的几行格子是各格连起来的字里哪几个字节。
+    pub(super) fn letters_in(&self, heights: Range<f32>) -> Range<usize> {
+        let first = self.rows.partition_point(|row| row.1 <= heights.start);
+        let next = self.rows.partition_point(|row| row.0 < heights.end);
+        let start = |row: usize| {
+            let start = self.starts.get(row * self.columns).copied();
+            start.unwrap_or_else(|| self.len())
+        };
+        start(first)..start(next)
+    }
+
     pub(super) fn rows_of(&self, range: Range<usize>, top: i32) -> Vec<Rect> {
         let mut rows = Vec::new();
-        for (index, cell) in self.cells.iter().enumerate() {
-            let start = self.starts[index];
+        for index in self.index_of(range.start).0..self.index_of(range.end).0 + 1 {
+            let (cell, start) = (&self.cells[index], self.starts[index]);
             let end = start + cell.paragraph.text().len();
             let (from, to) = (range.start.max(start), range.end.min(end));
             if from >= to {

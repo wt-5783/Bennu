@@ -122,12 +122,6 @@ impl TextBlock {
         self
     }
 
-    /// 整段字（不带格式）。
-    #[cfg(test)]
-    pub(crate) fn content(&self) -> &str {
-        &self.content
-    }
-
     /// 选中底色两头现在在哪、要到哪（测试看）。
     #[cfg(test)]
     pub(crate) fn selection_edges(&self) -> Option<[(f32, f32); 2]> {
@@ -257,12 +251,15 @@ impl<S: 'static> Widget<S> for TextBlock {
                     cx.text().rich_paragraph(&parts, size, Some(width))
                 }
             };
-            if self.align == Align::Center {
-                let within = match self.frame.width {
-                    Length::Hug | Length::Shrink => paragraph.width().ceil(),
-                    _ => width,
-                };
-                paragraph.center_lines(cx.text(), within);
+            let hugs = matches!(self.frame.width, Length::Hug | Length::Shrink);
+            match (self.align, hugs) {
+                (Align::Center, true) => {
+                    let widest = paragraph.width().ceil();
+                    paragraph.center_lines(cx.text(), widest);
+                }
+                (Align::Center, false) => paragraph.center_lines(cx.text(), width),
+                (_, true) => paragraph.hug(cx.text()),
+                (_, false) => {}
             }
             self.shaped = Some((size, width, paragraph));
             // 换了排法：选中的两头直接到新地方，不从旧排法里飞过来。
@@ -297,9 +294,8 @@ impl<S: 'static> Widget<S> for TextBlock {
         };
         paint_backgrounds(painter, cx, &self.spans, 1.0, placed);
         if let Some(range) = self.selected().filter(|_| self.has_focus) {
-            let spans = paragraph.spans(range);
             let (x, y) = (bounds.x as f32, bounds.y as f32);
-            for [left, top, right, bottom] in self.edges.rows(&spans) {
+            for [left, top, right, bottom] in self.edges.rows_of(paragraph, range) {
                 painter.fill_rounded_edges(
                     [x + left, y + top, x + right, y + bottom],
                     0.0,

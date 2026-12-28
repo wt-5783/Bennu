@@ -153,7 +153,6 @@ impl FileBrowser {
             return Task::none();
         }
         pane.directory_load_cancel = None;
-        pane.directory_loading_placeholder = None;
         let tab = pane.tab_mut();
         tab.directory_collection_phase = DirectoryCollectionPhase::Ready;
         match listed {
@@ -180,7 +179,7 @@ impl FileBrowser {
         }
         // 刚以管理员身份新建的：列出来了就进改名态，同读完普通文件夹。
         self.clamp_pane_viewports(&[request.pane_id]);
-        Task::batch([self.focus_created_entry_for_rename()])
+        self.look_for_awaited_entries()
     }
 
     /// `path` 是不是以管理员身份看着的文件夹本身或里面的条目（哪个窗格都算）。我们按路径读不了

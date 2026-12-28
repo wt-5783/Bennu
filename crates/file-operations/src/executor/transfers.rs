@@ -13,8 +13,8 @@ use std::time::Instant;
 use file_core::{
     claim_keep_both_targets, copy_path_with_options, move_path_with_options, CopiedTarget,
     FileError, FileOperationControls, FileTransferOptions, MovedSources, SpaceShortage,
-    TransferConflictStrategy, TransferOperation, TransferRequest, TransferStrategyEngine,
-    TransferSurvey, WrittenFilesystems,
+    StoppedTransfer, TransferConflictStrategy, TransferOperation, TransferRequest,
+    TransferStrategyEngine, TransferSurvey, WrittenFilesystems,
 };
 
 use crate::events::space_shortage_reason;
@@ -43,6 +43,7 @@ pub(super) async fn run_queued_transfers(
         },
         mode,
         transfers: Vec::new(),
+        left_behind: Vec::new(),
         metadata_loss: file_core::MetadataLossSummary::default(),
     };
     let mut requests = transfers
@@ -71,11 +72,11 @@ pub(super) async fn run_queued_transfers(
     };
     if let Err(error) = wait_until_space_fits(&survey, &controls, task_id, output).await {
         return match error {
-            NoSpace::Interrupted(error) => settled.stopped(error),
-            NoSpace::Unanswered(shortage) => FileOperationCompletion::Failed {
+            FileError::NotEnoughSpace(shortage) => FileOperationCompletion::Failed {
                 error: space_shortage_reason(&shortage),
                 partial_outcome: settled.outcome(),
             },
+            error => settled.stopped(error),
         };
     }
     progress.count(&survey);
@@ -143,31 +144,53 @@ pub(super) async fn run_queued_transfers(
                     Ok(CopiedTarget { target, metadata_loss, leftover_backup }) => {
                         settled.metadata_loss.absorb(metadata_loss);
                         first_error = first_error.or(leftover_backup);
-                        target.map(|target| CompletedTransfer { source, target })
+                        let transfer = target.map(|target| CompletedTransfer { source, target });
+                        match transfer {
+                            Some(transfer) if history_safe_transfer(&transfers[index]) => {
+                                Placed::New(transfer)
+                            }
+                            Some(transfer) => Placed::OntoExisting(transfer),
+                            None => Placed::Nothing,
+                        }
                     }
-                    Err(error @ (FileError::Cancelled | FileError::ApplicationStopping)) => {
-                        stopped.get_or_insert(error);
-                        None
-                    }
-                    Err(error) => {
-                        first_error.get_or_insert(error);
-                        None
+                    Err(StoppedTransfer { error, unfinished }) => {
+                        match error {
+                            FileError::Cancelled | FileError::ApplicationStopping => {
+                                stopped.get_or_insert(error);
+                            }
+                            error => {
+                                first_error.get_or_insert(error);
+                            }
+                        }
+                        unfinished.map_or(Placed::Nothing, Placed::Part)
                     }
                 };
-                if !moved.is_empty() {
-                    unfinished.moves.push(UnfinishedMove { placed, moved });
-                } else if let Some(transfer) = placed {
-                    if mode == QueuedTransferMode::Move {
-                        runner.renamed.push(transfer.clone());
+                match placed {
+                    placed if !moved.is_empty() => {
+                        unfinished.moves.push(UnfinishedMove { placed, moved });
                     }
-                    settled.transfers.push(transfer);
+                    Placed::New(transfer) | Placed::OntoExisting(transfer) => {
+                        if mode == QueuedTransferMode::Move {
+                            runner.renamed.push(transfer.clone());
+                        }
+                        settled.transfers.push(transfer);
+                    }
+                    Placed::Part(folder) => settled.left_behind.push(folder),
+                    Placed::Nothing => {}
                 }
                 runner.send_progress_if_due().await;
             }
         }
     }
     runner.send_progress().await;
-    if stopped.is_none() && !unfinished.moves.is_empty() {
+    if stopped.is_some() {
+        settled.leave_behind(
+            unfinished
+                .moves
+                .into_iter()
+                .map(|unfinished| unfinished.placed),
+        );
+    } else if !unfinished.moves.is_empty() {
         let renamed_already = settled.transfers.len();
         let _ = output.send(FileOperationEvent::Flushing { task_id }).await;
         match unfinished.finish(controls, &mut settled).await {
@@ -198,9 +221,20 @@ struct UnfinishedMoves {
 }
 
 struct UnfinishedMove {
-    /// 放了一半就出错的那一项没有：里面放好的那些照样要删源，重试时才只剩没放的。
-    placed: Option<CompletedTransfer>,
+    placed: Placed,
     moved: MovedSources,
+}
+
+/// 一项在目标那边放成了什么样。
+enum Placed {
+    /// 整个放好了，原来没有。
+    New(CompletedTransfer),
+    /// 整个放好了，换掉了、并进了原来就有的：不是多出来的，撤销时不能收走。
+    OntoExisting(CompletedTransfer),
+    /// 新建的文件夹，里面放了一部分就停了。移动时里面放好的那些照样要删源，重试时才只剩没放的。
+    Part(PathBuf),
+    /// 跳过了，或者一点都没放。
+    Nothing,
 }
 
 impl UnfinishedMoves {
@@ -210,23 +244,39 @@ impl UnfinishedMoves {
         mut controls: FileOperationControls,
         settled: &mut SettledTransfers,
     ) -> Result<(), FileError> {
-        self.written.flush(&mut controls).await?;
-        controls.wait_until_running().await?;
-        let (placed, moved): (Vec<_>, Vec<_>) = self
-            .moves
+        let Self { written, moves } = self;
+        let (placed, moved): (Vec<_>, Vec<_>) = moves
             .into_iter()
             .map(|UnfinishedMove { placed, moved }| (placed, moved))
             .unzip();
-        let removed = MovedSources::remove_all(moved, &controls).await?;
+        let removed = async {
+            written.flush(&mut controls).await?;
+            controls.wait_until_running().await?;
+            MovedSources::remove_all(moved, &controls).await
+        };
+        let removed = match removed.await {
+            Ok(removed) => removed,
+            Err(error) => {
+                settled.leave_behind(placed);
+                return Err(error);
+            }
+        };
         let (mut interrupted, mut first_error) = (None, None);
         for (placed, removed) in placed.into_iter().zip(removed) {
             match removed {
                 // 还没开始删就停了，源还在：不算移动过。
                 Err(error @ (FileError::Cancelled | FileError::ApplicationStopping)) => {
+                    settled.leave_behind([placed]);
                     interrupted.get_or_insert(error);
                 }
                 removed => {
-                    settled.transfers.extend(placed);
+                    match placed {
+                        Placed::New(transfer) | Placed::OntoExisting(transfer) => {
+                            settled.transfers.push(transfer);
+                        }
+                        // 里面放好的源已经删了，这里是唯一的一份：不当成多出来的收走。
+                        Placed::Part(_) | Placed::Nothing => {}
+                    }
                     first_error = first_error.or(removed.err());
                 }
             }
@@ -291,25 +341,41 @@ struct SettledTransfers {
     history_eligibility: FileOperationHistoryEligibility,
     mode: QueuedTransferMode,
     transfers: Vec<CompletedTransfer>,
+    left_behind: Vec<PathBuf>,
     metadata_loss: file_core::MetadataLossSummary,
 }
 
 impl SettledTransfers {
+    /// 停下时源一个没删，目标那边的都是多出来的。
+    fn leave_behind(&mut self, placed: impl IntoIterator<Item = Placed>) {
+        for placed in placed {
+            match placed {
+                Placed::New(CompletedTransfer { target, .. }) | Placed::Part(target) => {
+                    self.left_behind.push(target);
+                }
+                Placed::OntoExisting(_) | Placed::Nothing => {}
+            }
+        }
+    }
+
     fn outcome(self) -> FileOperationOutcome {
         let Self {
             history_eligibility,
             mode,
             transfers,
+            left_behind,
             metadata_loss,
         } = self;
         match mode {
             QueuedTransferMode::Copy => FileOperationOutcome::Copy {
                 transfers,
+                left_behind,
                 history_eligibility,
                 metadata_loss,
             },
             QueuedTransferMode::Move => FileOperationOutcome::Move {
                 transfers,
+                left_behind,
                 history_eligibility,
                 metadata_loss,
             },
@@ -357,37 +423,39 @@ async fn survey_transfers(
     }
 }
 
-/// 动手前看目标盘放不放得下。放不下就停住问用户，一个字节都不写：界面把任务暂停、弹框；
-/// 恢复运行（重试）就重新算，取消就按取消收尾，没人能答就是放不下、做不成。
+/// 动手前看目标盘放不放得下，放不下就停住问用户，一个字节都不写。
 async fn wait_until_space_fits(
     survey: &TransferSurvey,
     controls: &FileOperationControls,
     task_id: u64,
     output: &FileOperationEventSender,
-) -> Result<(), NoSpace> {
-    let mut controls = controls.clone();
+) -> Result<(), FileError> {
     while let Some(shortage) = survey.space_shortage().await {
-        let ask = async {
-            let _ = output
-                .send(FileOperationEvent::SpaceShortage {
-                    task_id,
-                    shortage: shortage.clone(),
-                })
-                .await;
-        };
-        match controls.ask_and_wait_for_resume(ask).await {
-            Ok(()) => {}
-            Err(FileError::ApplicationStopping) => return Err(NoSpace::Unanswered(shortage)),
-            Err(error) => return Err(NoSpace::Interrupted(error)),
-        }
+        wait_for_space(shortage, controls, task_id, output).await?;
     }
     Ok(())
 }
 
-/// 等地方时停下的原因。
-enum NoSpace {
-    Interrupted(FileError),
-    Unanswered(SpaceShortage),
+/// 放不下：界面把任务暂停、弹框。恢复运行（重试）就返回，由调用方重新算；取消就按取消收尾，没人能答就是
+/// 放不下、做不成。
+pub(crate) async fn wait_for_space(
+    shortage: SpaceShortage,
+    controls: &FileOperationControls,
+    task_id: u64,
+    output: &FileOperationEventSender,
+) -> Result<(), FileError> {
+    let ask = async {
+        let _ = output
+            .send(FileOperationEvent::SpaceShortage {
+                task_id,
+                shortage: shortage.clone(),
+            })
+            .await;
+    };
+    match controls.clone().ask_and_wait_for_resume(ask).await {
+        Err(FileError::ApplicationStopping) => Err(FileError::NotEnoughSpace(shortage)),
+        answered => answered,
+    }
 }
 
 /// 搬运策略（克隆 / 内核快拷 / 用户态）和并行度取决于目标盘：同一个目标目录只探测一次，

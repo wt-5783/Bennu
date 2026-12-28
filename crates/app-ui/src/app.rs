@@ -306,7 +306,6 @@ pub(crate) struct FileBrowser {
     /// 文件夹树面板显示着时才有。
     pub(crate) folder_tree: Option<crate::folder_tree::FolderTree>,
     pub(crate) renaming: Option<PathBuf>,
-    pending_created_entry_rename: Option<PathBuf>,
     pub(crate) clipboard_batch: Option<ClipboardBatch>,
     pub(crate) transfer_conflict: Option<TransferConflictState>,
     pub(crate) destructive_action_confirmation: Option<DestructiveActionConfirmation>,
@@ -395,8 +394,6 @@ pub(crate) struct FileBrowser {
     /// 设置常规页每次显示时重读，装了新终端不用重启。
     pub(crate) installed_terminals: Vec<desktop_linux::InstalledTerminal>,
     startup_rendering_environment: StartupRenderingEnvironment,
-    pub(super) pending_renderer_restart_environment:
-        Option<crate::startup_rendering::StartupRenderingEnvironment>,
     pub(crate) address_editing: Option<PaneAddressEditingSession>,
     next_address_editing_session_id: u64,
     pub(crate) column_width_overrides: HashMap<usize, f32>,
@@ -682,7 +679,6 @@ impl FileBrowser {
             selection_traits: selection::SelectionTraitsCache::default(),
             folder_tree: None,
             renaming: None,
-            pending_created_entry_rename: None,
             clipboard_batch: None,
             transfer_conflict: None,
             destructive_action_confirmation: None,
@@ -748,7 +744,6 @@ impl FileBrowser {
             installed_fonts: font_settings::InstalledFontList::default(),
             installed_terminals: Vec::new(),
             startup_rendering_environment,
-            pending_renderer_restart_environment: None,
             address_editing: None,
             next_address_editing_session_id: 1,
             column_width_overrides: HashMap::new(),
@@ -820,7 +815,6 @@ impl FileBrowser {
         browser.apply_media_preferences_to_preview();
         browser.refresh_column_width_reference_content_width();
         startup_trace::mark_once("file_browser_new_ready");
-        let startup_rendering_environment = browser.startup_rendering_environment.clone();
         let thumbnail_cache_trimming = Task::future(thumbnails::keep_thumbnail_cache_trimmed(
             browser.thumbnail_cache.cache_dir().to_path_buf(),
         ))
@@ -828,7 +822,7 @@ impl FileBrowser {
         (
             browser,
             Task::batch([
-                startup_environment_command(startup_rendering_environment),
+                startup_environment_command(),
                 start_search_service,
                 thumbnail_cache_trimming,
             ]),

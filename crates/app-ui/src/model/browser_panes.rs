@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use file_core::{
     DirectoryEntry, ResolvedEntryChange, ScanOptions, SortDirection, SortField, TrashEntry,
@@ -14,8 +15,8 @@ use file_operations::{
 };
 
 use super::path_migration::{
-    cancel_and_clear_expanded_directories, migrate_directory_entry, migrate_expanded_directories,
-    migrate_optional_path, migrate_path_map_keys, retain_optional_path_outside_subtree,
+    cancel_and_clear_expanded_directories, migrate_expanded_directories, migrate_optional_path,
+    migrate_path_map_keys, retain_optional_path_outside_subtree,
 };
 use super::{
     displayed_address_directory, BrowserLocation, FolderSorts, HistoryEntry, ListSortPreference,
@@ -195,26 +196,15 @@ pub(crate) struct ColumnBrowserViewport {
     pub(crate) width: f32,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DirectoryLoadingPlaceholder {
-    pub(crate) entries: Vec<DirectoryLoadingPlaceholderEntry>,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct DirectoryLoadingPlaceholderEntry {
-    pub(crate) entry: DirectoryEntry,
-}
-
 /// 窗格：一组标签，加上只属于窗格自己的加载与滚动状态。浏览状态（目录、
 /// 条目、选择、历史……）只存在于标签里；窗格同一时刻只加载活动标签，所以
-/// 加载代号、取消令牌、占位和滚动视口跟着窗格走。「活动标签」只是
+/// 加载代号、取消令牌和滚动视口跟着窗格走。「活动标签」只是
 /// `active_tab_id` 这个引用，`tab()` 取到的就是唯一的那份。
 #[derive(Debug, Clone)]
 pub(crate) struct BrowserPane {
     pub(crate) id: BrowserPaneId,
     pub(crate) tabs: Vec<BrowserTab>,
     pub(crate) active_tab_id: usize,
-    pub(crate) directory_loading_placeholder: Option<DirectoryLoadingPlaceholder>,
     pub(crate) column_browser_viewport: ColumnBrowserViewport,
     /// 多栏视图每一栏的滚动位置，键是那一栏的目录。
     pub(crate) column_viewports: HashMap<PathBuf, ColumnViewport>,
@@ -264,7 +254,6 @@ impl BrowserPane {
             id,
             active_tab_id,
             tabs,
-            directory_loading_placeholder: None,
             column_browser_viewport: ColumnBrowserViewport::default(),
             column_viewports: HashMap::new(),
             list_viewport: None,
@@ -293,11 +282,10 @@ impl BrowserPane {
             .expect("a pane owns its active tab")
     }
 
-    /// 切换活动标签。占位属于离开的那个目录，不带给新标签。
+    /// 切换活动标签。
     pub(crate) fn activate_tab(&mut self, tab_id: usize) {
         debug_assert!(self.tabs.iter().any(|tab| tab.id == tab_id));
         self.active_tab_id = tab_id;
-        self.directory_loading_placeholder = None;
     }
 
     /// 开始活动标签的一次目录加载：作废上一次（取消令牌、换代号），迟到的
@@ -327,6 +315,19 @@ impl BrowserPane {
         self.tab_mut().listing_source = None;
     }
 
+    /// 窗格不再要任何回信了（收掉、退出程序）：它和它各标签在途的读取都取消。
+    pub(crate) fn stop_reading(&mut self) {
+        let root = self.directory_load_cancel.take();
+        let expanded = self
+            .tabs
+            .iter_mut()
+            .flat_map(|tab| tab.expanded_directories.values_mut())
+            .filter_map(|expanded| expanded.load_cancel.take());
+        for cancellation in root.into_iter().chain(expanded) {
+            cancellation.cancel();
+        }
+    }
+
     pub(crate) fn migrate_completed_paths(&mut self, migrations: &CompletedPathMigrations) {
         let active_tab_id = self.active_tab_id;
         let mut active_effect = TabMigrationEffect::default();
@@ -346,11 +347,6 @@ impl BrowserPane {
         match active_effect.cached_tree {
             CachedTreeEffect::Kept => {}
             CachedTreeEffect::PathsMigrated => {
-                if let Some(placeholder) = &mut self.directory_loading_placeholder {
-                    for placeholder_entry in &mut placeholder.entries {
-                        migrate_directory_entry(&mut placeholder_entry.entry, migrations);
-                    }
-                }
                 migrate_path_map_keys(&mut self.column_viewports, migrations);
             }
         }
@@ -374,7 +370,6 @@ impl BrowserPane {
     pub(crate) fn discard_unavailable_directory_subtree(&mut self, unavailable_directory: &Path) {
         self.tab_mut()
             .discard_unavailable_directory_subtree(unavailable_directory);
-        self.directory_loading_placeholder = None;
         self.column_viewports
             .retain(|path, _| !path.starts_with(unavailable_directory));
     }
@@ -388,10 +383,8 @@ impl BrowserPane {
         self.tab_mut().directory_collection_phase = DirectoryCollectionPhase::Ready;
     }
 
-    /// 活动标签换了目录或缓存的目录树作废时，窗格自己持有的那部分：占位与
-    /// 多栏滚动位置。
+    /// 活动标签换了目录或缓存的目录树作废时，窗格自己持有的那部分：滚动位置。
     pub(crate) fn reset_directory_view(&mut self) {
-        self.directory_loading_placeholder = None;
         self.column_browser_viewport = ColumnBrowserViewport::default();
         self.column_viewports.clear();
         self.list_viewport = None;
@@ -414,6 +407,8 @@ pub(crate) struct BrowserTab {
     pub(crate) selected: Option<PathBuf>,
     pub(crate) selected_paths: SelectedPaths,
     pub(crate) selection_anchor: Option<PathBuf>,
+    /// 等的时候用户自己选了别的就不等了（见 `focus_on`）：抢过来的话，接着按删除键删的是它们。
+    pub(crate) awaited: Option<AwaitedEntries>,
     pub(crate) deepest_open_column_directory: Option<PathBuf>,
     /// 用户点名要去的路径（地址栏、定位找到的文件），见 `ScanOptions::revealed_path`。
     /// 一直留到离开这棵目录树：在栏里点到别处时，上一级栏里那个隐藏条目还在，点得回去。
@@ -443,6 +438,13 @@ pub(crate) struct PendingDirectoryChanges {
     changes: Vec<ResolvedEntryChange>,
 }
 
+/// 刚做出来的，等列表列出来了要拿它们怎么办。
+#[derive(Debug, Clone)]
+pub(crate) enum AwaitedEntries {
+    Select(Arc<[PathBuf]>),
+    Rename(PathBuf),
+}
+
 impl BrowserTab {
     /// 筛选条说的那次搜索：正在搜的，或者还没搜、先选着条件的。
     pub(crate) fn open_search(&self) -> Option<&SearchWorkspaceState> {
@@ -452,6 +454,15 @@ impl BrowserTab {
     /// 正在看的真实目录；回收站没有。
     pub(crate) fn current_directory(&self) -> Option<&Path> {
         self.location.directory()
+    }
+
+    /// 从 `directory` 看进去，地址栏写着的那个文件夹：分栏里是最深开着的那一栏，别的看法就是它自己。
+    pub(crate) fn shown_directory_from<'a>(&'a self, directory: &'a Path) -> &'a Path {
+        displayed_address_directory(
+            directory,
+            self.view_mode(),
+            self.deepest_open_column_directory.as_ref(),
+        )
     }
 
     /// 列出来的就是这里全部的东西：读完了，刷新着的也算（照旧显示原来完整的那一份）。搜索结果边找边添、滚到哪读到哪，
@@ -535,12 +546,7 @@ impl BrowserTab {
         match &self.location {
             BrowserLocation::Trash => Some(TabDropDestination::Trash),
             BrowserLocation::Directory(directory) => Some(TabDropDestination::Directory(
-                displayed_address_directory(
-                    directory,
-                    self.view_mode(),
-                    self.deepest_open_column_directory.as_ref(),
-                )
-                .to_path_buf(),
+                self.shown_directory_from(directory).to_path_buf(),
             )),
             BrowserLocation::Search(_)
             | BrowserLocation::Network(_)
@@ -568,6 +574,7 @@ impl BrowserTab {
             selected: None,
             selected_paths: SelectedPaths::default(),
             selection_anchor: None,
+            awaited: None,
             deepest_open_column_directory: None,
             revealed_path: None,
             expanded_directories: HashMap::new(),
@@ -683,8 +690,14 @@ impl BrowserTab {
         }
     }
 
+    /// 用户把焦点放到 `focus` 上（没有就是哪个都不在）。
+    pub(crate) fn focus_on(&mut self, focus: Option<PathBuf>) {
+        self.selected = focus;
+        self.awaited = None;
+    }
+
     pub(crate) fn clear_selection(&mut self) {
-        self.selected = None;
+        self.focus_on(None);
         self.selected_paths.clear();
         self.selection_anchor = None;
     }

@@ -6,8 +6,8 @@ use crate::task::Task;
 
 use super::FileBrowser;
 use crate::model::{
-    BrowserLocation, BrowserPaneId, BrowserPaneLayout, LandingFolder, Message, PendingOperation,
-    SplitAxis, TransferSources,
+    BrowserLocation, BrowserPane, BrowserPaneId, BrowserPaneLayout, BrowserTab, LandingFolder,
+    Message, PendingOperation, SplitAxis, TransferSources,
 };
 
 impl FileBrowser {
@@ -30,15 +30,27 @@ impl FileBrowser {
 
     /// 把另一个窗格 `other` 的标签页接到活动窗格后面，回到单窗格，活动窗格的当前标签页不变。
     pub(super) fn merge_into_active_pane(&mut self, other: BrowserPaneId) {
-        let active = self.active_pane_id();
+        let merged = self.remove_pane(other, self.active_pane_id());
+        self.pane_mut().tabs.extend(merged.tabs);
+    }
+
+    /// 收掉窗格 `closing`，`remaining` 占满。读取按窗格认，它发起的没有别的窗格能接：都停下；读好了还在路上的
+    /// 收信时认出来丢掉（[`Self::directory_load_is_current`]）。
+    pub(super) fn remove_pane(
+        &mut self,
+        closing: BrowserPaneId,
+        remaining: BrowserPaneId,
+    ) -> BrowserPane {
         let index = self
             .panes
             .iter()
-            .position(|pane| pane.id == other)
+            .position(|pane| pane.id == closing)
             .expect("a split layout names panes that exist");
-        let merged = self.panes.remove(index);
-        self.pane_mut().tabs.extend(merged.tabs);
-        self.pane_layout = BrowserPaneLayout::Single { active };
+        let mut closed = self.panes.remove(index);
+        closed.stop_reading();
+        self.clear_directory_metadata_demands_for_pane(closing);
+        self.pane_layout = BrowserPaneLayout::Single { active: remaining };
+        closed
     }
 
     /// Ctrl+F3：键盘焦点换到另一侧的窗格。
@@ -74,7 +86,7 @@ impl FileBrowser {
     pub(super) fn other_pane_landing(&self) -> Option<LandingFolder> {
         self.other_pane_id()
             .and_then(|other| self.pane_by_id(other))
-            .and_then(|pane| landing_folder_of(&pane.tab().location))
+            .and_then(|pane| landing_folder_of(pane.tab()))
     }
 
     pub(crate) fn other_pane_id(&self) -> Option<BrowserPaneId> {
@@ -90,10 +102,12 @@ impl FileBrowser {
     }
 }
 
-/// 另一侧能往里放东西的文件夹：普通文件夹，或以管理员身份看着的（以管理员身份往里写）。
-fn landing_folder_of(location: &BrowserLocation) -> Option<LandingFolder> {
-    match location {
-        BrowserLocation::Directory(directory) => Some(LandingFolder::own(directory.clone())),
+/// 另一侧能往里放东西的文件夹：地址栏写着的那个，或以管理员身份看着的（以管理员身份往里写）。
+fn landing_folder_of(tab: &BrowserTab) -> Option<LandingFolder> {
+    match &tab.location {
+        BrowserLocation::Directory(directory) => Some(LandingFolder::own(
+            tab.shown_directory_from(directory).to_path_buf(),
+        )),
         BrowserLocation::Administrator(directory) => Some(LandingFolder {
             directory: directory.clone(),
             access: desktop_linux::FileAccess::Administrator,

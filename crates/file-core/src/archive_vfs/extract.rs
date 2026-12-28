@@ -14,20 +14,17 @@ use tokio::process::Command;
 
 use super::tree::{ArchiveMemberTree, PickedMember};
 use crate::archive_extraction::display_names::rename_to_display_names;
-use crate::archive_extraction::seven_zip::{
-    extracting_command, run_seven_zip_extraction, seven_zip_output_directory_switch,
-};
+use crate::archive_extraction::links::{create_links_to_root, undo_rewritten_links};
+use crate::archive_extraction::seven_zip::{extracting_command, run_seven_zip_extraction};
 use crate::archive_extraction::{archive_extraction_format_for_path, tar::feed_tar};
-use crate::archive_listing::list_archive_members_with_format;
-use crate::ops::move_to_available_name;
+use crate::archive_listing::{list_archive_members_with_format, ArchiveListingEntry};
+use crate::ops::{move_to_available_name, refuse_without_space};
 use crate::seven_zip_job::locate_seven_zip;
 use crate::tar_job::extracting_tar_command;
+use crate::tool_names::{argument_bytes, MOST_ARGUMENT_BYTES};
 use crate::{
     ArchiveExtractionFormat, ArchivePassword, ArchiveProgress, FileError, FileOperationControls,
 };
-
-/// 一次命令行里成员名字的总长上限。内核的上限（连环境变量一般 2 MiB）留一半余地；选得再多就分几次解。
-const MEMBER_ARGUMENT_BYTES: usize = 1024 * 1024;
 
 /// 批量提取请求：把包内虚拟路径成员解压到真实目标目录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +113,10 @@ async fn extract_group(
     let picked = picked_members(&tree, group)?;
 
     let total_files = picked.iter().map(|member| member.files).sum();
-    let total_bytes = picked.iter().map(|member| member.bytes).sum();
+    let total_bytes = picked
+        .iter()
+        .fold(0_u64, |total, member| total.saturating_add(member.bytes));
+    refuse_without_space(&request.destination, total_bytes)?;
     let runs = argument_batches(&picked);
     let mut progress_length = total_bytes;
     let mut files_before = 0;
@@ -149,13 +149,13 @@ async fn extract_group(
             | ArchiveExtractionFormat::Rar => {
                 let password = request.password.as_ref();
                 run_seven_zip_extraction(
-                    seven_zip_command(&archive, stored, staging, password)?,
+                    seven_zip_command(&archive, stored, staging, password, &members).await?,
                     &archive,
                     password,
                     controls,
                     |sample| {
                         report(ArchiveProgress {
-                            completed_bytes: total_bytes * u64::from(sample.percent) / 100,
+                            completed_bytes: sample.completed_bytes(total_bytes),
                             total_bytes,
                             completed_entries: sample.completed_items,
                             total_entries: None,
@@ -178,6 +178,10 @@ async fn extract_group(
     let staging = staging.to_path_buf();
     let destination = request.destination.clone();
     tokio::task::spawn_blocking(move || {
+        if format != ArchiveExtractionFormat::Tar {
+            undo_rewritten_links(&staging, &members)?;
+            create_links_to_root(&staging, &members)?;
+        }
         rename_to_display_names(&staging, &members)?;
         picked
             .iter()
@@ -222,42 +226,38 @@ fn picked_members(
         .collect()
 }
 
+/// 名字一条命令行放不下就分几次解。
 fn argument_batches(picked: &[PickedMember]) -> Vec<Vec<OsString>> {
     let mut batches: Vec<Vec<OsString>> = Vec::new();
     let mut room = 0;
     for stored in picked.iter().flat_map(|member| &member.stored) {
-        // 结尾的 0 和指向它的指针也算在里面。
-        let size = stored.len() + 1 + size_of::<usize>();
+        let stored = OsString::from_vec(stored.clone());
+        let size = argument_bytes(&stored);
         if size > room {
             batches.push(Vec::new());
-            room = MEMBER_ARGUMENT_BYTES;
+            room = MOST_ARGUMENT_BYTES;
         }
         room = room.saturating_sub(size);
         let batch = batches.last_mut().expect("刚建了一批");
-        batch.push(OsString::from_vec(stored.clone()));
+        batch.push(stored);
     }
     batches
 }
 
-fn seven_zip_command(
+async fn seven_zip_command(
     archive: &Path,
     stored: &[OsString],
     staging: &Path,
     password: Option<&ArchivePassword>,
+    members: &[ArchiveListingEntry],
 ) -> Result<Command, FileError> {
-    let mut command = extracting_command(&locate_seven_zip()?, archive, staging);
-    // -spd：名字按字面匹配，不当通配符。没有密码时给空的 `-p`：7z 不会停下来问，直接报需要密码。
+    let mut command = extracting_command(&locate_seven_zip()?, archive, staging, members).await?;
+    // 没有密码时给空的 `-p`：7z 不会停下来问，直接报需要密码。
     command
-        .arg("x")
-        .arg("-y")
-        .arg("-bsp1")
-        .arg("-bso0")
-        .arg("-spd")
         .arg(match password {
             Some(password) => format!("-p{}", password.as_str()),
             None => "-p".to_owned(),
         })
-        .arg(seven_zip_output_directory_switch(staging))
         .arg("--")
         .arg(archive)
         .args(stored);
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 3000);
         for batch in batches {
             let bytes = batch.iter().map(|name| name.len()).sum::<usize>();
-            assert!(bytes <= MEMBER_ARGUMENT_BYTES);
+            assert!(bytes <= MOST_ARGUMENT_BYTES);
         }
         assert!(argument_batches(&[]).is_empty());
     }

@@ -504,8 +504,6 @@ pub enum FileError {
     /// 调用方据此问用户要不要直接永久删除。
     #[error("{path:?} cannot be moved to Trash: {reason}")]
     TrashUnavailable { path: PathBuf, reason: String },
-    #[error("could not watch {path:?}: {message}")]
-    Watch { path: PathBuf, message: String },
     #[error("archive {path:?}: {message}")]
     Archive { path: PathBuf, message: String },
     #[error("could not convert {path:?}: {message}")]
@@ -523,6 +521,12 @@ pub enum FileError {
     ArchivePasswordRequired { path: PathBuf },
     #[error("archive {path:?} password is incorrect")]
     ArchiveInvalidPassword { path: PathBuf },
+    /// 放不下，一个字节都还没写：腾出地方再来一次就行。
+    #[error(
+        "{:?} needs {} bytes, but only {} are free there",
+        .0.destination, .0.required_bytes, .0.available_bytes
+    )]
+    NotEnoughSpace(crate::SpaceShortage),
     #[error("invalid input for {path:?}: {message}")]
     InvalidInput { path: PathBuf, message: String },
     #[error("no available name based on {base:?} in {directory:?}")]

@@ -232,7 +232,7 @@ impl FileBrowser {
     pub(in crate::app) fn accept_action_task_end(
         &mut self,
         task_id: u64,
-        end: TaskEnd<'_>,
+        end: TaskEnd,
     ) -> Task<Message> {
         let Some(run_id) = self.action_runs.run_waiting_for(task_id) else {
             return Task::none();
@@ -249,28 +249,28 @@ impl FileBrowser {
         let mut follow_up_task = Task::none();
         match end {
             TaskEnd::Completed(outcome) => {
-                run.produced.extend(produced_paths(outcome));
-                if let FileOperationOutcome::Convert { failures, .. } = outcome {
+                run.produced.extend(produced_paths(&outcome));
+                if let FileOperationOutcome::Convert { failures, .. } = &outcome {
                     run.failures.extend(failures.iter().cloned());
                 }
-                run.outcomes.push(outcome.clone());
-                if let (
-                    Some(follow_up),
-                    FileOperationOutcome::CreateDirectories { leaf_paths, .. },
-                ) = (follow_up, outcome)
-                {
-                    if let Some(folder) = leaf_paths.first() {
-                        follow_up_task =
-                            self.enqueue_follow_up(run_id, follow_up.operation(folder));
-                    }
+                let next = match (follow_up, &outcome) {
+                    (
+                        Some(follow_up),
+                        FileOperationOutcome::CreateDirectories { leaf_paths, .. },
+                    ) => leaf_paths.first().map(|folder| follow_up.operation(folder)),
+                    (_, _) => None,
+                };
+                run.outcomes.push(outcome);
+                if let Some(next) = next {
+                    follow_up_task = self.enqueue_follow_up(run_id, next);
                 }
             }
             TaskEnd::Failed { partial, error } => {
-                run.outcomes.push(partial.clone());
-                run.stop.get_or_insert(RunStop::Failed(error.to_owned()));
+                run.outcomes.push(partial);
+                run.stop.get_or_insert(RunStop::Failed(error));
             }
             TaskEnd::Canceled(partial) => {
-                run.outcomes.push(partial.clone());
+                run.outcomes.push(partial);
                 run.stop.get_or_insert(RunStop::Canceled);
             }
         }
@@ -321,7 +321,7 @@ impl FileBrowser {
         let Some(run) = self.action_runs.runs.remove(&run_id) else {
             return Task::none();
         };
-        self.operation_history.record_action(&run.outcomes);
+        self.operation_history.record_action(run.outcomes);
         let finished = FinishedRun {
             plan: run.plan,
             // 停下时交出来的是停下那一步之前做成的。
@@ -338,27 +338,12 @@ impl FileBrowser {
         }
         let mut tasks = vec![self.action_notification_command(&finished)];
         if finished.stop.is_none() {
-            self.select_results_here(&finished.results);
+            tasks.push(self.select_results(finished.results.as_slice().into()));
             if let Some(menu) = &finished.plan.then {
                 tasks.push(self.launch_service_menu(menu, finished.results.clone()));
             }
         }
         Task::batch(tasks)
-    }
-
-    /// 结果在当前文件夹里就选中它们（和创建副本一样）。
-    fn select_results_here(&mut self, results: &[PathBuf]) {
-        let Some(directory) = self.tab().current_directory().map(PathBuf::from) else {
-            return;
-        };
-        let here = results
-            .iter()
-            .filter(|path| path.parent() == Some(directory.as_path()))
-            .cloned()
-            .collect::<Vec<_>>();
-        if !here.is_empty() {
-            self.select_operation_result_paths(here);
-        }
     }
 }
 

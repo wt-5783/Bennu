@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use file_core::{validate_entry_name, EntryNameKind, ResolvedEntryChange};
 use file_operations::{
     path_after_completed_migrations, CompletedPathMigration, CompletedPathMigrations,
-    FileOperationCompletion, FileOperationOutcome, RenameRejection,
+    FileOperationCompletion, FileOperationOutcome, Landing, RenameRejection,
 };
 
 use super::task_end::TaskOwner;
@@ -191,6 +191,12 @@ impl FileBrowser {
     ) -> Task<Message> {
         self.close_space_shortage_of(task_id);
         let completed_operation = self.operation_queue.operation(task_id).cloned();
+        let made = match &completion {
+            FileOperationCompletion::Succeeded(outcome) => outcome.landing(),
+            FileOperationCompletion::Failed { .. }
+            | FileOperationCompletion::Canceled(_)
+            | FileOperationCompletion::RenameRejected { .. } => Landing::Nowhere,
+        };
         let queue_outcome = queue_finish_from_completion(&completion);
         let Some(terminal_status) = self.operation_queue.finish(task_id, queue_outcome) else {
             return Task::none();
@@ -198,6 +204,17 @@ impl FileBrowser {
         self.incoming_orders.forget_finished(&self.operation_queue);
 
         let completed_successfully = matches!(completion, FileOperationCompletion::Succeeded(_));
+        // 重读先开始：下面要选中做出来的，知道正在重读就等读好，不拿还没列出它们的旧列表去找。
+        // 搬走了的先跟过去，重读的才是现在的文件夹。
+        let path_migration_task = self.migrate_paths_after_file_operation(&completion);
+        let pane_reload_task = if let Some(operation) = completed_operation.as_deref() {
+            self.invalidate_list_directory_summaries_for_file_operation(operation);
+            self.finish_refresh_task_for_operation(operation, completed_successfully)
+        } else {
+            // 不知道是哪个操作，失效不了哪几个：看得见的文件夹项数都重数。
+            self.invalidate_list_directory_summaries_for_visible_panes();
+            self.reload_visible_panes_after_file_operation()
+        };
         let user_task = self.task_owner(task_id) == TaskOwner::User;
         let created_path = (completed_successfully && user_task)
             .then(|| match &completion {
@@ -236,11 +253,11 @@ impl FileBrowser {
                 tasks.push(self.open_directory_in_new_tab(path));
             }
             (Some(CreatedEntryAfter::Select), Some(path)) => {
-                self.select_operation_result_paths(vec![path]);
+                tasks.push(self.select_results([path].into()));
             }
             (_, _) => {
                 if let Some(path) = created_path {
-                    self.pending_created_entry_rename = Some(path);
+                    self.rename_when_listed(path);
                 }
             }
         }
@@ -251,17 +268,8 @@ impl FileBrowser {
                 .as_deref()
                 .is_some_and(QueuedFileOperation::selects_completed_copies)
         {
-            if let FileOperationCompletion::Succeeded(FileOperationOutcome::Copy {
-                transfers,
-                ..
-            }) = &completion
-            {
-                self.select_operation_result_paths(
-                    transfers
-                        .iter()
-                        .map(|transfer| transfer.target.clone())
-                        .collect(),
-                );
+            if let Landing::Entries(copies) = made {
+                tasks.push(self.select_results(copies));
             }
         }
 
@@ -310,7 +318,6 @@ impl FileBrowser {
             Task::none()
         };
 
-        let path_migration_task = self.migrate_paths_after_file_operation(&completion);
         let search_removal_task = match &removed_file_paths {
             Some(removed_paths) => {
                 self.shelf.forget_removed(removed_paths);
@@ -332,14 +339,6 @@ impl FileBrowser {
             }
         }
 
-        let pane_reload_task = if let Some(operation) = completed_operation.as_deref() {
-            self.invalidate_list_directory_summaries_for_file_operation(operation);
-            self.finish_refresh_task_for_operation(operation, completed_successfully)
-        } else {
-            // 不知道是哪个操作，失效不了哪几个：看得见的文件夹项数都重数。
-            self.invalidate_list_directory_summaries_for_visible_panes();
-            self.reload_visible_panes_after_file_operation()
-        };
         // 挂起期间回收站可能被本批任务改了很多条;终结时若仍有别的批次在跑,
         // 这次补刷会被挂起逻辑再次拦下并重新记脏,最后一个批次结束后刷到终态。
         let trash_batch_rescan_task = if completed_operation
@@ -399,9 +398,6 @@ impl FileBrowser {
             })
             .collect();
         self.shelf.follow(migrations);
-        if let Some(path) = &mut self.pending_created_entry_rename {
-            *path = path_after_completed_migrations(path, migrations);
-        }
         if let Some(path) = &mut self.renaming {
             *path = path_after_completed_migrations(path, migrations);
         }
@@ -417,11 +413,7 @@ impl FileBrowser {
     }
 
     pub(super) fn commit_rename(&mut self) -> Task<Message> {
-        let Some(path) = self
-            .renaming
-            .clone()
-            .or_else(|| self.tab().selected.clone())
-        else {
+        let Some(path) = self.renaming.clone() else {
             return Task::none();
         };
 
@@ -518,6 +510,10 @@ impl FileBrowser {
         }
 
         self.select_path(path.clone());
+        self.rename_input = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.rename_input_history.reset();
         self.rename_rejection = None;
         let kind = self
@@ -541,18 +537,6 @@ impl FileBrowser {
         let Some(path) = self.tab().selected.clone() else {
             return Task::none();
         };
-        self.begin_rename(path)
-    }
-
-    pub(super) fn focus_created_entry_for_rename(&mut self) -> Task<Message> {
-        let Some(path) = self.pending_created_entry_rename.clone() else {
-            return Task::none();
-        };
-        if self.entry_for_path(&path).is_none() {
-            return Task::none();
-        }
-
-        self.pending_created_entry_rename = None;
         self.begin_rename(path)
     }
 

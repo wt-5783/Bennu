@@ -28,11 +28,7 @@ impl FileBrowser {
         request: DirectoryLoadRequest,
         failure: DirectoryLoadFailure,
     ) -> Task<Message> {
-        let request_is_current = self.pane_by_id(request.pane_id).is_some_and(|pane| {
-            request.generation == pane.directory_load_generation
-                && pane.tab().current_directory() == Some(request.path.as_path())
-        });
-        if !request_is_current {
+        if !self.directory_load_is_current(&request) {
             return Task::none();
         }
 
@@ -104,7 +100,6 @@ impl FileBrowser {
             return;
         };
         pane.tab_mut().directory_collection_phase = DirectoryCollectionPhase::Ready;
-        pane.directory_loading_placeholder = None;
         pane.directory_load_cancel = None;
     }
 

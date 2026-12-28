@@ -5,10 +5,11 @@ use std::ops::Range;
 
 use tondo::{Color, GlyphLook, Painter, Rect};
 
-use super::{Body, Deco, Run, Sheet, CHECK_SIZE, CODE_PADDING, QUOTE_BAR};
+use super::{Body, Deco, Piece, Run, Sheet, Spot, CHECK_SIZE, CODE_PADDING, QUOTE_BAR};
 use crate::theme::Corner;
 use crate::widget::PaintCx;
 use crate::widgets::layout::RULE_ALPHA;
+use crate::widgets::selection_edges::SelectionEdges;
 use crate::widgets::text::{paint_backgrounds, paint_strikes};
 
 /// 画的时候每一块怎么动。
@@ -17,7 +18,9 @@ pub(crate) trait Stage {
     fn drift(&self, piece: usize) -> i32;
     /// 挪得最远的一块挪了多远：看哪些块露在裁剪范围里时放宽这么多。
     fn reach(&self) -> i32;
-    /// 第 `piece` 块的符号（列表的点、引用的竖条、代码的底、行内代码的底、删除线；表格整个）多浓。
+    /// 第 `piece` 块旁边画的（列表的点、引用的竖条、代码块的底）这一帧离排好的地方多远、多浓。
+    fn mark(&self, piece: usize) -> GlyphLook;
+    /// 第 `piece` 块字底下、字上面画的（行内代码的底、删除线；表格、分隔线整个）多浓。
     fn deco(&self, piece: usize) -> f32;
     /// 第 `piece` 块里在动的字从第几个字节到第几个字节（只问这几个字），没有是空的。
     fn moving(&self, piece: usize) -> Range<usize>;
@@ -35,6 +38,10 @@ impl Stage for Still {
 
     fn reach(&self) -> i32 {
         0
+    }
+
+    fn mark(&self, piece: usize) -> GlyphLook {
+        self.glyph(piece, 0)
     }
 
     fn deco(&self, _piece: usize) -> f32 {
@@ -66,20 +73,60 @@ impl Sheet {
         first..last.max(first)
     }
 
-    /// 画整篇（只画看得见的块）：先画底、符号，再垫 `marks` 那几处和选中的底色，最后画字。`marks`、`selection` 按看得见
-    /// 的是哪几块给（相对整篇的左上角，选中的每行左、上、右、下，两头可以落在像素中间）。整篇从 `area` 的左上角画起，
-    /// 符号、横线和 `area` 一样宽。
+    /// `from..to` 选中的底色在 `shown` 那几块里的每一行的左、上、右、下（相对整篇的左上角），两头滑到哪照 `edges`。
+    pub(crate) fn selection_rows(
+        &self,
+        from: Spot,
+        to: Spot,
+        shown: Range<usize>,
+        stage: &impl Stage,
+        edges: &SelectionEdges,
+    ) -> Vec<[f32; 4]> {
+        let tops = [from, to].map(|spot| self.caret(spot).1 + stage.drift(spot.block) as f32);
+        edges.rows(&self.rows(from, to, shown, stage), tops)
+    }
+
+    /// `shown` 那几块里和画笔裁剪范围上下相交的字，从哪到哪：一块可以有几万行，看得见的只有几十行。
+    fn letters_shown(
+        &self,
+        shown: Range<usize>,
+        painter: &Painter,
+        origin: (i32, i32),
+        reach: i32,
+    ) -> [Spot; 2] {
+        let clip = painter.clip();
+        let letters = |block: usize| {
+            let (piece, down) = (&self.pieces[block], origin.1 as f32);
+            let from = (clip.y - reach) as f32 - down - piece.top;
+            let to = (clip.bottom() + reach) as f32 - down - piece.top;
+            match piece.body() {
+                Some(Body::Run(run)) => run.paragraph.letters_in(from - run.at.1..to - run.at.1),
+                Some(Body::Table(grid)) => grid.letters_in(from..to),
+                Some(Body::Rule) | None => 0..0,
+            }
+        };
+        let (first, last) = (shown.start, shown.end - 1);
+        [(first, letters(first).start), (last, letters(last).end)]
+            .map(|(block, at)| Spot { block, at })
+    }
+
+    /// 画整篇（只画看得见的块）：先画底、符号，再垫 `marks` 那几处和选中的底色，最后画字。`marks` 按看得见的字从哪到哪
+    /// 给，`selection` 按看得见的是哪几块给（相对整篇的左上角，选中的每行左、上、右、下，两头可以落在像素中间）。整篇从
+    /// `area` 的左上角画起，符号、横线和 `area` 一样宽。
     pub(crate) fn paint(
         &self,
         painter: &mut Painter,
         cx: &mut PaintCx<'_>,
         area: Rect,
-        marks: impl FnOnce(Range<usize>) -> Vec<(Rect, Color)>,
+        marks: impl FnOnce([Spot; 2]) -> Vec<(Rect, Color)>,
         selection: impl FnOnce(Range<usize>) -> Vec<[f32; 4]>,
         stage: &impl Stage,
     ) {
         let (origin, width) = ((area.x, area.y), area.width);
         let visible = self.visible(painter, origin, stage.reach());
+        if visible.is_empty() {
+            return;
+        }
         let at = |index: usize| {
             let top = self.pieces[index].top.round() as i32;
             (origin.0, origin.1 + top + stage.drift(index))
@@ -90,14 +137,13 @@ impl Sheet {
                 continue;
             };
             match body {
-                Body::Run(run) => run.paint_under(
-                    painter,
-                    cx,
-                    at(index),
-                    (width, piece.height),
-                    self.scale,
-                    alpha,
-                ),
+                Body::Run(run) => {
+                    let (size, mark) = ((width, piece.height), stage.mark(index));
+                    let (x, y) = at(index);
+                    let beside = (x + mark.offset.0, y + mark.offset.1);
+                    run.paint_mark(painter, cx, beside, size, self.scale, mark.alpha);
+                    run.paint_backgrounds(painter, cx, at(index), alpha);
+                }
                 Body::Table(grid) => grid.paint_under(painter, cx, at(index), alpha),
                 Body::Rule => {
                     let line = cx.px(1.0).round().max(1.0) as i32;
@@ -111,7 +157,8 @@ impl Sheet {
                 }
             }
         }
-        for (rect, color) in marks(visible.clone()) {
+        let letters = self.letters_shown(visible.clone(), painter, origin, stage.reach());
+        for (rect, color) in marks(letters) {
             painter.fill_rect(rect.translate(origin.0, origin.1), color);
         }
         let (x, y) = (origin.0 as f32, origin.1 as f32);
@@ -139,6 +186,23 @@ impl Sheet {
             }
         }
     }
+
+    /// 换下去的 `piece` 旁边画的，照原来的地方（上沿离整篇的上沿 `top`）按 `alpha` 淡。
+    pub(crate) fn paint_mark_of(
+        &self,
+        piece: &Piece,
+        painter: &mut Painter,
+        cx: &mut PaintCx<'_>,
+        area: Rect,
+        top: f32,
+        alpha: f32,
+    ) {
+        if let Some(Body::Run(run)) = piece.body() {
+            let at = (area.x, area.y + top.round() as i32);
+            let size = (area.width, piece.height);
+            run.paint_mark(painter, cx, at, size, self.scale, alpha);
+        }
+    }
 }
 
 impl Run {
@@ -163,8 +227,8 @@ impl Run {
         )
     }
 
-    /// 字底下的：符号、代码的底、行内代码的底，按 `alpha` 淡；`scale` 是整篇排的时候的缩放。
-    fn paint_under(
+    /// 旁边画的：列表的点、引用的竖条、代码块的底，按 `alpha` 淡；`scale` 是整篇排的时候的缩放。
+    fn paint_mark(
         &self,
         painter: &mut Painter,
         cx: &mut PaintCx<'_>,
@@ -236,6 +300,16 @@ impl Run {
                 }
             }
         }
+    }
+
+    /// 行内代码的底，按 `alpha` 淡。
+    fn paint_backgrounds(
+        &self,
+        painter: &mut Painter,
+        cx: &mut PaintCx<'_>,
+        at: (i32, i32),
+        alpha: f32,
+    ) {
         let origin = self.origin(at);
         paint_backgrounds(painter, cx, &self.spans, alpha, |range| {
             self.paragraph

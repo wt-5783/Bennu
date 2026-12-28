@@ -3,9 +3,10 @@
 //! 只读，所以 7z 和解压预览一样跑在只读得到这个包（和它的分卷）的沙盒里。
 
 use std::path::PathBuf;
+use std::process::Stdio;
 
 use crate::archive_extraction::{reject_tar_password, tar::feed_tar};
-use crate::archive_listing::{list_seven_zip_entries, preview_tool_access};
+use crate::archive_listing::{list_seven_zip_entries, preview_tool_access, unpacked_bytes};
 use crate::seven_zip_job::{
     locate_seven_zip, run_seven_zip_job, seven_zip_failure, SevenZipJobFailure,
 };
@@ -61,11 +62,7 @@ async fn check_with_seven_zip(
     )
     .await?;
     let total_entries = entries.iter().filter(|entry| !entry.is_directory()).count();
-    let total_bytes = entries
-        .iter()
-        .filter(|entry| !entry.is_directory())
-        .map(|entry| entry.member.len)
-        .sum::<u64>();
+    let total_bytes = unpacked_bytes(entries.iter().map(|entry| &entry.member));
 
     let mut command =
         tool_confinement::command(locate_seven_zip()?, &preview_tool_access(&request.archive));
@@ -74,9 +71,9 @@ async fn check_with_seven_zip(
         command.arg(format!("-p{}", password.as_str()));
     }
     command.arg("--").arg(&request.archive).kill_on_drop(true);
-    let outcome = run_seven_zip_job(command, &mut controls, |sample| {
+    let outcome = run_seven_zip_job(command, Stdio::null(), &mut controls, |sample| {
         progress(ArchiveProgress {
-            completed_bytes: total_bytes * u64::from(sample.percent) / 100,
+            completed_bytes: sample.completed_bytes(total_bytes),
             total_bytes,
             completed_entries: sample.completed_items.min(total_entries),
             total_entries: Some(total_entries),

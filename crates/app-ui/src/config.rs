@@ -18,8 +18,7 @@ pub(crate) use app_config::{
 mod config_file;
 mod renderer_probe_cache;
 pub(crate) use renderer_probe_cache::{
-    clear_renderer_probe_cache, load_renderer_probe_cache, save_renderer_probe_cache,
-    RendererProbeCacheRecord,
+    load_renderer_probe_cache, save_renderer_probe_cache, RendererProbeCacheRecord,
 };
 mod blank_double_click;
 pub(crate) use blank_double_click::BlankDoubleClick;
@@ -55,6 +54,7 @@ pub(crate) use stored_preferences::{
 mod user_config_loading;
 pub(crate) use user_config_loading::{
     load_user_config_for_app_config, read_user_preferences_without_repair,
+    replace_damaged_state_database,
 };
 mod user_preferences;
 pub(crate) use user_preferences::{save_user_preferences, stored_change, UserPreferences};

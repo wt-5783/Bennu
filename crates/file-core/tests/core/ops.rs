@@ -128,31 +128,6 @@ async fn batch_rename_paths_allows_swapping_names() {
 }
 
 #[tokio::test]
-async fn create_empty_file_writes_zero_length_file() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("empty.txt");
-
-    let created = create_empty_file(&file).await.unwrap();
-
-    assert_eq!(created, file);
-    assert!(created.is_file());
-    assert_eq!(fs::metadata(&created).unwrap().len(), 0);
-}
-
-#[tokio::test]
-async fn create_file_with_contents_writes_exact_bytes() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("clipboard.bin");
-
-    let created = create_file_with_contents(&file, b"clipboard bytes")
-        .await
-        .unwrap();
-
-    assert_eq!(created, file);
-    assert_eq!(fs::read(&created).unwrap(), b"clipboard bytes");
-}
-
-#[tokio::test]
 async fn delete_path_permanently_removes_files_and_directories() {
     let dir = tempdir().unwrap();
     let file = dir.path().join("remove.txt");
@@ -182,23 +157,6 @@ async fn delete_path_permanently_missing_path_returns_structured_error() {
         } => {
             assert_eq!(error_path, path);
             assert_eq!(source.kind(), io::ErrorKind::NotFound);
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn create_empty_file_existing_path_returns_structured_error() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("existing.txt");
-    fs::write(&file, b"taken").unwrap();
-
-    let error = create_empty_file(&file).await.unwrap_err();
-
-    match error {
-        FileError::CreateFile { path, source } => {
-            assert_eq!(path, file);
-            assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
         }
         other => panic!("unexpected error: {other:?}"),
     }
@@ -352,7 +310,7 @@ async fn copy_conflict_replace_rejects_target_directory_containing_source_path()
     .await
     .unwrap_err();
 
-    match error {
+    match error.error {
         FileError::InvalidInput { path, message } => {
             assert_eq!(path, inner);
             assert_eq!(
@@ -547,7 +505,7 @@ async fn a_directory_is_not_placed_inside_itself_through_a_symlink() {
     .unwrap_err();
 
     for error in [copied, moved] {
-        match error {
+        match error.error {
             FileError::InvalidInput { path, message } => {
                 assert_eq!(path, inside);
                 assert_eq!(message, "cannot copy a directory into itself");
@@ -561,6 +519,60 @@ async fn a_directory_is_not_placed_inside_itself_through_a_symlink() {
         "nothing is created inside the source"
     );
     assert_eq!(fs::read(project.join("a.txt")).unwrap(), b"a");
+}
+
+async fn assert_moving_onto_itself_is_refused(
+    from: &Path,
+    to: &Path,
+    strategy: TransferConflictStrategy,
+) {
+    let error = move_path_with_options(
+        from,
+        to,
+        FileTransferOptions::running(tokio_util::sync::CancellationToken::new())
+            .with_conflict_strategy(strategy),
+        &file_core::MovedSources::new(Default::default()),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error.error, FileError::InvalidInput { path, message }
+            if path == to && message == "the source and the target are the same item"),
+        "{error:?}"
+    );
+}
+
+/// 拿一个文件去替换它的另一个硬链接：改名什么也不做却说做成了，源还在原处。
+#[tokio::test]
+async fn moving_over_a_hard_link_of_the_same_file_is_refused() {
+    let dir = tempdir().unwrap();
+    let (from, to) = (dir.path().join("a.txt"), dir.path().join("b.txt"));
+    fs::write(&from, b"same").unwrap();
+    fs::hard_link(&from, &to).unwrap();
+
+    assert_moving_onto_itself_is_refused(&from, &to, TransferConflictStrategy::Replace).await;
+
+    assert!(from.exists() && to.exists());
+}
+
+/// 经链接目录写成两条路径的同一个文件夹：合并进它自己时，里面的空文件夹不能当搬空了的删掉。
+#[tokio::test]
+async fn merging_a_folder_into_itself_keeps_its_empty_folders() {
+    let dir = tempdir().unwrap();
+    let real = dir.path().join("real");
+    let empty = real.join("project/empty");
+    fs::create_dir_all(&empty).unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+
+    assert_moving_onto_itself_is_refused(
+        &real.join("project"),
+        &link.join("project"),
+        TransferConflictStrategy::Merge,
+    )
+    .await;
+
+    assert!(empty.is_dir());
 }
 
 /// 源经符号链接写成字面上不在被替换的目录里，实际在：替换前就拒绝，旧目标和源都不动。
@@ -583,7 +595,7 @@ async fn replace_rejects_a_target_containing_the_source_through_a_symlink() {
     .await
     .unwrap_err();
 
-    match error {
+    match error.error {
         FileError::InvalidInput { path, message } => {
             assert_eq!(path, target);
             assert_eq!(

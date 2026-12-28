@@ -755,6 +755,10 @@ mod details_tests;
 mod outline_tests;
 
 #[cfg(test)]
+#[path = "overflow_row_tests.rs"]
+mod overflow_row_tests;
+
+#[cfg(test)]
 #[path = "unfolded_tests.rs"]
 mod unfolded_tests;
 
@@ -829,6 +833,14 @@ mod title_bar_tests;
 #[cfg(test)]
 #[path = "pointer_tests.rs"]
 mod pointer_tests;
+
+#[cfg(test)]
+#[path = "records_costs_tests.rs"]
+mod records_costs_tests;
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod records_tests;
 
 #[cfg(test)]
 #[path = "settings_tests.rs"]

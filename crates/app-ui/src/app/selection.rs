@@ -10,6 +10,7 @@ use crate::model::{BrowserViewMode, FileDeleteAction, Message};
 
 #[cfg(test)]
 mod activation_tests;
+mod after_operation;
 mod chosen_items;
 #[cfg(test)]
 mod chosen_items_tests;
@@ -34,6 +35,8 @@ mod media_next;
 mod menu_state;
 mod own_drag;
 pub(super) use own_drag::OwnDrag;
+#[cfg(test)]
+pub(super) use own_drag::choose_listed_file;
 mod scope_selection;
 mod selected_entries;
 #[cfg(test)]
@@ -50,22 +53,6 @@ impl FileBrowser {
         tab.selection_anchor = Some(path.clone());
         self.pending_keyboard_column_focus = None;
         self.focus_path(path);
-    }
-
-    /// 批量操作(复制副本等)完成后的整批选中:全部进入选中集,
-    /// 主选中与焦点落在最后一个目标上。
-    pub(super) fn select_operation_result_paths(&mut self, paths: Vec<PathBuf>) {
-        let Some(anchor) = paths.first().cloned() else {
-            return;
-        };
-        let Some(primary) = paths.last().cloned() else {
-            return;
-        };
-        let tab = self.tab_mut();
-        tab.selected_paths = paths.into_iter().collect();
-        tab.selection_anchor = Some(anchor);
-        self.pending_keyboard_column_focus = None;
-        self.focus_path(primary);
     }
 
     pub(super) fn handle_entry_hovered(&mut self, path: PathBuf) -> Task<Message> {
@@ -104,7 +91,6 @@ impl FileBrowser {
 
     pub(in crate::app) fn clear_file_selection(&mut self) {
         self.tab_mut().clear_selection();
-        self.rename_input.clear();
     }
 
     fn column_select_all_directory(&self) -> Option<PathBuf> {
@@ -244,13 +230,18 @@ impl FileBrowser {
                 .find(|path| !is_removed(path))
                 .map(Path::to_path_buf)
         });
-        let Some(target) = target else {
-            self.clear_file_selection();
-            self.preview_engine.clear_preview();
-            return Task::none();
+        // 让给下一个不是用户自己选的：做出来的还在等的照样等。
+        let awaited = self.tab_mut().awaited.take();
+        let focusing = match target {
+            Some(target) => self.select_path_from_keyboard(target),
+            None => {
+                self.clear_file_selection();
+                self.preview_engine.clear_preview();
+                Task::none()
+            }
         };
-
-        self.select_path_from_keyboard(target)
+        self.tab_mut().awaited = awaited;
+        focusing
     }
 
     pub(super) fn active_file_selection(&self) -> Vec<PathBuf> {
@@ -261,7 +252,8 @@ impl FileBrowser {
     /// 成本不能随选中数增长（找到第一个还显示着的选中项就停）。
     pub(super) fn has_active_file_selection(&self) -> bool {
         let tab = self.tab();
-        tab.selected.is_some()
+        let focus = tab.selected.as_deref();
+        focus.is_some_and(|focus| self.entry_for_path(focus).is_some())
             || self.display_order().is_some_and(|order| {
                 tab.selected_paths
                     .iter()
@@ -297,15 +289,7 @@ impl FileBrowser {
 
     pub(super) fn focus_path(&mut self, path: PathBuf) {
         self.pending_keyboard_column_focus = None;
-        self.update_rename_input(&path);
-        self.tab_mut().selected = Some(path);
+        self.tab_mut().focus_on(Some(path));
         self.preview_engine.clear_preview();
-    }
-
-    fn update_rename_input(&mut self, path: &Path) {
-        self.rename_input = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
     }
 }
