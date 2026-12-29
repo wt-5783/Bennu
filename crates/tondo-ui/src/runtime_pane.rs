@@ -35,6 +35,7 @@ impl<A: App> Pane<A> {
             captured: None,
             carry: None,
             focused: None,
+            keyboard_due: false,
             focus_shown: false,
             driver: super::focus::Driver::Pointer,
             reveal_pending: false,
@@ -252,7 +253,7 @@ impl<A: App> Pane<A> {
             self.read_for_app(read);
         }
         if common.app.take_keyboard(self.id) {
-            self.tree.want_keyboard_target();
+            self.keyboard_due = true;
             self.settle_focus(common, now);
         }
         if common.app.keyboard_menu(self.id) {
@@ -526,6 +527,12 @@ impl<A: App> Pane<A> {
             Some(shape) => shape,
             None => PointerShape::Default,
         }
+    }
+
+    /// 给读屏软件的整棵树。菜单开着时按键归最里层的菜单（见 [`Pane::input`]），读屏软件的焦点也在那。
+    pub(super) fn readable(&self) -> accesskit::TreeUpdate {
+        let focus = self.tree.open_menu().or(self.focused);
+        self.tree.accessibility(&self.title, focus)
     }
 
     /// 读屏软件要做的事：「按一下」交给那个控件，它不接就往上交（上面的知道是它第几个子控件那一支）；

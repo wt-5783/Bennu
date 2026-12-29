@@ -95,6 +95,8 @@ struct Pane<A: App> {
     /// 按住的那个拖着东西过别的控件（[`crate::EventCx::carry`]）：现在接着它的是谁。
     carry: Option<carry::Carry>,
     focused: Option<NodeId>,
+    /// 应用要把键盘交给内容（[`App::take_keyboard`]），还没交出去：换上来的内容排版时才生出来。
+    keyboard_due: bool,
     /// 焦点的样子显着（[`crate::widget::Event::ShowFocus`]）：用键盘挪的焦点，之后指针还没按下、没挪到别的控件上。
     focus_shown: bool,
     /// 最近是谁在操作：按键以后控件要的焦点显出来（方向键在侧栏里换项、快捷键叫输入框拿焦点），指针以后不显。
@@ -558,9 +560,7 @@ impl<A: App> Application for Runtime<A> {
     fn accessibility_tree(&mut self, window: WindowId) -> accesskit::TreeUpdate {
         let (_, pane) = self.enter(window);
         pane.access_stale = false;
-        // 菜单开着时按键归最里层的菜单（见 [`Pane::input`]），读屏软件的焦点也在那。
-        let focus = pane.tree.open_menu().or(pane.focused);
-        pane.tree.accessibility(&pane.title, focus)
+        pane.readable()
     }
 
     fn accessibility_update(&mut self, window: WindowId) -> Option<accesskit::TreeUpdate> {

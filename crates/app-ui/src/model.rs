@@ -29,7 +29,7 @@ use crate::app::convert::ConvertMessage;
 use crate::config::{RenderingGpuPreference, UiLanguage, UiLanguageSetting, UserConfig};
 use crate::network_connections::NetworkConnectionMessage;
 use crate::shortcuts::CaptureSlot;
-use crate::sidebar_devices::{SidebarDeviceAction, SidebarDeviceActionRequest};
+use crate::sidebar_devices::SidebarDeviceAction;
 use crate::thumbnail_cache::ThumbnailLoadOutcome;
 use file_operations::FileOperationCompletion;
 use file_operations::QueuedTransfer;
@@ -104,12 +104,13 @@ pub(crate) use convert::{
 };
 mod batch_rename;
 pub(crate) use batch_rename::{
-    BatchRenameCaseRule, BatchRenameExtensionMode, BatchRenameInsertMode, BatchRenameInsertRule,
-    BatchRenameMessage, BatchRenamePreviewStatus, BatchRenameRandomMode, BatchRenameRemoveClass,
-    BatchRenameRemoveMode, BatchRenameRemoveRule, BatchRenameReplaceRule, BatchRenameReplaceScope,
-    BatchRenameRule, BatchRenameRuleKind, BatchRenameRuleParams, BatchRenameSequenceRule,
-    BatchRenameSliceMode, BatchRenameSliceRule, BatchRenameSortMode, BatchRenameSources,
-    BatchRenameState, BatchRenameTemplateToken, ShownBatchRename,
+    fill_name_template, split_file_name, BatchRenameCaseRule, BatchRenameExtensionMode,
+    BatchRenameInsertMode, BatchRenameInsertRule, BatchRenameMessage, BatchRenamePreviewStatus,
+    BatchRenameRandomMode, BatchRenameRemoveClass, BatchRenameRemoveMode, BatchRenameRemoveRule,
+    BatchRenameReplaceRule, BatchRenameReplaceScope, BatchRenameRule, BatchRenameRuleKind,
+    BatchRenameRuleParams, BatchRenameSequenceRule, BatchRenameSliceMode, BatchRenameSliceRule,
+    BatchRenameSortMode, BatchRenameSources, BatchRenameState, BatchRenameTemplateToken,
+    ShownBatchRename,
 };
 mod properties;
 pub(crate) use properties::{
@@ -121,7 +122,7 @@ pub(crate) use properties::{
     FilePropertiesPermissionUpdate, FilePropertiesPermissionWriteOutcome,
     FilePropertiesPermissions, FilePropertiesPresentation, FilePropertiesRequest,
     FilePropertiesReread, FilePropertiesSnapshot, FilePropertiesState, FilePropertiesTargetSet,
-    PermissionBatchOutcome, PermissionBatchPathFailure,
+    PermissionBatchOutcome, PermissionChange, PermissionHolders, PermissionSpread,
 };
 // 纯搬移：SQLite 预览模型类型已下沉 bennu-preview，此处 re-export 维持
 // crate::model::SqlitePreviewMessage 等既有调用路径不变。
@@ -265,8 +266,7 @@ pub(crate) enum Message {
     SidebarDeviceMiddlePressed(BrowserPaneId, StorageDeviceId),
     SidebarDeviceActionSelected(StorageDeviceId, SidebarDeviceAction),
     SidebarDeviceActionFinished(
-        SidebarDeviceActionRequest,
-        SidebarDeviceAction,
+        StorageDeviceId,
         Result<bennu_sidebar::SidebarDeviceActionOutcome, String>,
     ),
     EncryptedUnlock(crate::app::encrypted_unlock::EncryptedUnlockMessage),

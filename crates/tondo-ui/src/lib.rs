@@ -145,7 +145,7 @@ pub use widgets::between::{between, Between};
 pub use widgets::button::{button, Button, ButtonStyle};
 pub use widgets::carry::see_through;
 pub use widgets::checkerboard::{checkerboard, Checkerboard};
-pub use widgets::choice::{checkbox, chip, radio, switch, Choice, Dot};
+pub use widgets::choice::{checkbox, chip, mixed_chip, radio, switch, Choice, Dot};
 pub use widgets::context_menu::{context_menu, ContextMenu};
 pub use widgets::delayed::{delayed, Delayed};
 pub use widgets::dialog::{dialog, Dialog};
@@ -174,7 +174,7 @@ pub use widgets::list::{
 pub use widgets::menu_button::{choice_button, menu_button, MenuButton};
 pub use widgets::menu_item::{menu_item, separator, MenuItem};
 pub use widgets::morph::{morph, Morph};
-pub use widgets::nav::{nav, nav_entry, Nav, NavEntry, NavMark, Presence};
+pub use widgets::nav::{nav, nav_entry, Nav, NavEntry, NavMark, Presence, ICON as NAV_ICON};
 pub use widgets::option_card::{option_card, OptionCard};
 pub use widgets::overflow_row::{drop_row, overflow_row, OverflowRow, Yields};
 pub use widgets::pages::{pages, Pages};

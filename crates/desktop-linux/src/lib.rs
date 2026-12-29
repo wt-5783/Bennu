@@ -13,6 +13,7 @@ mod gio_runtime;
 mod gvfs_devices;
 mod gvfs_paths;
 mod launcher_file;
+mod mount_users;
 pub mod network_mounts;
 pub mod network_secrets;
 pub mod open;
@@ -70,11 +71,11 @@ pub use network_mounts::{
     connect_network_neighborhood, list_network_neighborhood, load_mounted_network_locations,
     load_network_mounts, mount_network_connection, mount_network_connection_with_credentials,
     mount_network_location, network_neighborhood_listings, unmount_network_connection,
-    unmount_network_location, validate_network_connection_uri, LoginPrompt, MountAnswers,
-    MountLogin, MountQuestion, MountedNetworkConnection, MountedNetworkLocation, NetworkConnection,
-    NetworkConnectionId, NetworkLocation, NetworkMountCredentials, NetworkMountError,
-    NetworkMountState, NetworkMounts, NetworkNeighbor, NetworkNeighborhood, NetworkProtocol,
-    NetworkTarget, QuestionAnswer,
+    unmount_network_location, validate_network_connection_uri, InvalidNetworkAddress, LoginPrompt,
+    MountAnswers, MountLogin, MountQuestion, MountedNetworkConnection, MountedNetworkLocation,
+    NetworkConnection, NetworkConnectionId, NetworkLocation, NetworkMountCredentials,
+    NetworkMountError, NetworkMountState, NetworkMounts, NetworkNeighbor, NetworkNeighborhood,
+    NetworkProtocol, NetworkTarget, QuestionAnswer,
 };
 pub use network_secrets::{
     clear_network_connection_credentials, lookup_network_connection_credentials,

@@ -13,6 +13,15 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Unmount", "卸载"),
     ("Eject", "弹出"),
     ("Safely Remove", "安全移除"),
+    ("“%1” can be unplugged now", "“%1”可以拔了"),
+    ("“%1” has been ejected", "“%1”弹出了"),
+    ("Could not unlock “%1”: %2", "“%1”解不了锁：%2"),
+    ("Could not mount “%1”: %2", "“%1”挂载不了：%2"),
+    ("Could not unmount “%1”: %2", "“%1”卸载不了：%2"),
+    ("Could not eject “%1”: %2", "“%1”弹不出来：%2"),
+    ("a program is using it", "还有程序在用它"),
+    ("in use by %1", "%1 正在用它"),
+    ("the system did not allow it", "系统没有允许"),
     ("Connect", "连接"),
     ("Disconnect", "断开连接"),
     ("Save to Network", "保存到「网络」"),
@@ -88,6 +97,41 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
         "The user name or password was not accepted.",
         "用户名或密码不对。",
     ),
+    (
+        "It needs a user name and password.",
+        "它要用户名和密码。",
+    ),
+    (
+        "GVfs is not running. Install gvfs, then start Bennu again.",
+        "GVfs 没在运行。装上 gvfs，再重开 Bennu。",
+    ),
+    ("%1 may not be installed (%2)", "%1 可能没装（%2）"),
+    (
+        "It is connected, but has no folder here. gvfsd-fuse may not be running.",
+        "连上了，但本机没有对应的文件夹。gvfsd-fuse 可能没在运行。",
+    ),
+    (
+        "The address has to start with something like smb:// or sftp://",
+        "地址要以 smb://、sftp:// 这样的开头",
+    ),
+    (
+        "%1:// is not a network location that can be opened",
+        "%1:// 不是能打开的网络位置",
+    ),
+    ("This is not an address for %1", "这不是 %1 的地址"),
+    ("The address has no computer name", "地址里没写电脑名"),
+    (
+        "Add the name of the shared folder: smb://computer/share",
+        "还要写上共享文件夹的名字：smb://电脑名/共享名",
+    ),
+    (
+        "Enter the password in its own field, not in the address",
+        "密码填在密码框里，不要写进地址",
+    ),
+    (
+        "Connected, but could not save the network password: %1",
+        "连上了，但密码没能存下来：%1",
+    ),
     ("Add Network Connection", "添加网络连接"),
     ("Edit Network Connection", "编辑网络连接"),
     ("Connect Network Location", "连接网络位置"),
@@ -145,6 +189,10 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     (
         "The saved password did not work: %1",
         "保存的密码解不开：%1",
+    ),
+    (
+        "Could not look for a saved password: %1",
+        "没能查有没有存过密码：%1",
     ),
     (
         "%1 is unlocked, but it has no filesystem that can be opened.",

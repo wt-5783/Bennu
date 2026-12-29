@@ -139,7 +139,7 @@ pub(crate) enum TransferMessage {
         fingerprint: String,
     },
     /// 等到了接收锁：之前在收的 Bennu 进程退出了，这个进程接手接收。
-    ReceiverLockAcquired(std::sync::Arc<ReceiverLock>),
+    ReceiverLockTaken(Result<std::sync::Arc<crate::sole_process::SoleProcessLock>, String>),
     /// 接手时前一个进程的接收端口放掉了（或等够了）：按接收角色重启服务。
     ReceiverPortReleased,
     // ---- 设置（R9） ----
@@ -449,7 +449,7 @@ impl FileBrowser {
                 crate::task::Task::none()
             }
             TransferMessage::RefreshDevicesRequested => self.refresh_devices(),
-            TransferMessage::ReceiverLockAcquired(lock) => self.accept_receiver_lock(lock),
+            TransferMessage::ReceiverLockTaken(lock) => self.accept_receiver_lock(lock),
             TransferMessage::ReceiverPortReleased => {
                 self.start_or_restart_local_send_service();
                 crate::task::Task::none()
@@ -640,7 +640,7 @@ impl FileBrowser {
                 file_id,
                 received,
             } => {
-                self.accept_receive_progress(&session_id, file_id, received);
+                self.accept_receive_progress(&session_id, &file_id, received);
                 crate::task::Task::none()
             }
             ReceiveEvent::ReceiveFinished { session_id, report } => {
@@ -746,6 +746,7 @@ mod background;
 mod device_checks;
 mod device_search;
 mod direct_send;
+mod failures;
 mod favorites;
 mod history;
 mod incoming;
@@ -766,20 +767,19 @@ use device_search::DeviceSearch;
 pub(crate) use direct_send::{
     DirectSendFailure, DirectSendOutcome, DirectSendPhase, DirectSendState, Outgoing,
 };
+pub(crate) use failures::failed_file_lines;
 pub(crate) use favorites::{
     device_icon, service_favorites, AddressFormMessage, FavoriteAddressForm, FavoriteRow,
 };
 pub(crate) use history::{Direction, HistoryItem, HistoryRecord, HistoryResult, TransferHistory};
-pub(crate) use incoming::{
-    incoming_entries, IncomingEntry, IncomingStep, IncomingTransferConfirmation,
-};
+pub(crate) use incoming::{IncomingEntry, IncomingStep, IncomingTransferConfirmation};
 pub(crate) use link_receive::{LinkReceiveMessage, LinkReceivePhase, LinkReceiving};
 pub(crate) use local_send_window::LocalSendPage;
 pub(crate) use local_send_window::{ChooserTarget, LocalSendWindow, StagedSize, StagedTab};
 pub(crate) use messages::{message_link, IncomingMessage, MessageTitle};
 pub(crate) use notices::{NoticeSubject, NotificationOnScreen};
 pub(crate) use qr_links::QrLinks;
-pub(crate) use receiver_role::{receiver_lock_subscription, ReceiverLock, ReceiverRole};
+pub(crate) use receiver_role::{receiver_lock_subscription, ReceiverRole};
 pub(crate) use tasks::{
     ReceivePhase, ReceiveSource, ReceiveTask, TransferKind, TransferTask, TransferTasks,
 };
